@@ -1,131 +1,297 @@
 """Somfy Protect Api"""
-import base64
-from json import JSONDecodeError
-from typing import Any, Callable, Dict, List, Optional, Union
 
-from oauthlib.oauth2 import LegacyApplicationClient, TokenExpiredError
-from requests import Response
-from requests_oauthlib import OAuth2Session
+import logging
+import os
+import re
+import tempfile
+import threading
+import time
+from typing import Any, Dict, List, Optional, Union
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+
+import certifi
+from requests import RequestException, Response
 
 from somfy_protect_api.api.devices.category import Category
-from somfy_protect_api.api.model import (
-    AvailableStatus,
-    Device,
-    Site,
-)
+from somfy_protect_api.api.model import AvailableStatus, Device, Site, User
+from somfy_protect_api.sso import REQUEST_TIMEOUT, SomfyProtectSso
+
+LOGGER = logging.getLogger(__name__)
+SIREN_TEST_SOUNDS = [
+    "smokeExtended",
+    "siren1s",
+    "armed",
+    "disarmed",
+    "intrusion",
+    "ok",
+]
+TEST_SIREN_ACTIONS = [f"test_{sound}" for sound in SIREN_TEST_SOUNDS]
+
 
 BASE_URL = "https://api.myfox.io"
+VIDEO_URL = "https://video.myfox.io"
+# video.myfox.io still chains to DigiCert Global Root CA, which certifi no longer ships.
+VIDEO_EXTRA_CA = os.path.join(
+    os.path.dirname(os.path.dirname(__file__)), "certs", "digicert_global_root_ca.pem"
+)
+_VIDEO_CA_BUNDLE_LOCK = threading.Lock()
+_VIDEO_CA_BUNDLE: str | None = None
 
-SOMFY_PROTECT_TOKEN = "https://sso.myfox.io/oauth/oauth/v2/token"
+ACCESS_LIST = ["gate", "latch", "lock", "unlock", "force_lock"]
 
 ACTION_LIST = [
     "shutter_open",
     "shutter_close",
     "autoprotection_pause",
-    "light_on",
+    "battery_changed",
+    "change_video_backend",
+    "checkin",
+    "checkout",
+    "firmware_update_start",
+    "range_test_start",
+    "range_test_stop",
+    "garage_close",
+    "garage_learn",
+    "garage_open",
+    "gate_close",
+    "gate_learn",
+    "gate_open",
+    "light_learn",
     "light_off",
+    "light_on",
+    "mounted",
+    "prepare_push_to_talk",
     "reboot",
     "halt",
+    "rolling_shutter_down",
+    "rolling_shutter_learn",
+    "rolling_shutter_up",
+    "measure_ambient_light",
+    "stream_start",
+    "stream_stop",
+    "test_extend",
+    "test_stop",
+    "siren_3_sec",
+    "test_start",
+    "test_mfa",
     "sound_test",
-    "measure_ambiant_light",
 ]
 
 
 class SomfyProtectApi:
     """Somfy Protect Api Class"""
 
-    def __init__(
-        self,
-        username: str,
-        password: str,
-        token: Optional[Dict[str, str]] = None,
-        token_updater: Optional[Callable[[str], None]] = None,
-        user_agent: Optional[str] = "Somfy Protect",
-    ):
+    def __init__(self, sso: SomfyProtectSso):
+        self.sso = sso
+        self._metrics = {}
 
-        self.username = username
-        self.password = password
-        self.client_id = base64.b64decode(
-            "ODRlZGRmNDgtMmI4ZS0xMWU1LWIyYTUtMTI0Y2ZhYjI1NTk1XzQ3NWJ1cXJmOHY4a2d3b280Z293MDhna2tjMGNrODA0ODh3bzQ0czhvNDhzZzg0azQw"
-        ).decode("utf-8")
-        self.client_secret = base64.b64decode(
-            "NGRzcWZudGlldTB3Y2t3d280MGt3ODQ4Z3c0bzBjOGs0b3djODBrNGdvMGNzMGs4NDQ="
-        ).decode("utf-8")
-        self.token_updater = token_updater
+    def _request(
+        self, method: str, path: str, base_url: str = BASE_URL, **kwargs: Any
+    ) -> Response:
+        """Make an HTTP request.
 
-        extra = {"client_id": self.client_id, "client_secret": self.client_secret}
+        We don't use the built-in token refresh mechanism of OAuth2 session because
+        we want to allow overriding the token refresh logic.
 
-        self._oauth = OAuth2Session(
-            client=LegacyApplicationClient(client_id=self.client_id),
-            token=token,
-            auto_refresh_kwargs=extra,
-            token_updater=token_updater,
-        )
-        self._oauth.headers["User-Agent"] = user_agent
-
-    def get_sites(self) -> List[Site]:
-        """Get All Sites
+        Args:
+            method (str): HTTP method.
+            path (str): Request path.
+            base_url (str): Base URL for the request.
+            **kwargs: Extra arguments passed to the HTTP client.
 
         Returns:
-            List[Site]: List of Site object
+            Response: Requests response object.
+
+        Raises:
+            RequestException: When the HTTP request fails.
+        """
+
+        url = f"{base_url}{path}"
+        kwargs.setdefault("timeout", REQUEST_TIMEOUT)
+        if base_url == VIDEO_URL:
+            kwargs.setdefault("verify", video_ca_bundle())
+
+        start_time = time.monotonic()
+        try:
+            response, refreshed = self.sso.request(method, url, **kwargs)
+        except RequestException as exc:
+            LOGGER.error(
+                "Request failed %s %s (%s)",
+                method.upper(),
+                _redact_url(url),
+                type(exc).__name__,
+            )
+            exc.args = (re.sub(r"(access_token=)[^&\s\"'<>)]*", r"\1****", str(exc)),)
+            raise exc from None
+
+        # requests includes response.url verbatim when raise_for_status builds an error.
+        if "access_token=" in response.url:
+            response.url = _redact_url(response.url)
+
+        elapsed_ms = (time.monotonic() - start_time) * 1000
+        self._record_metrics(method, path, response.status_code, elapsed_ms, refreshed)
+        LOGGER.debug(
+            "API {} {} -> {} in {:.1f}ms".format(
+                method.upper(),
+                _redact_url(url),
+                response.status_code,
+                elapsed_ms,
+            )
+        )
+
+        return response
+
+    def _record_metrics(
+        self, method: str, path: str, status: int, elapsed_ms: float, refreshed: bool
+    ) -> None:
+        key = f"{method.upper()} {_redact_url(path)}"
+        stats = self._metrics.get(
+            key, {"count": 0, "total_ms": 0.0, "errors": 0, "refresh": 0}
+        )
+        stats["count"] += 1
+        stats["total_ms"] += elapsed_ms
+        if status >= 400:
+            stats["errors"] += 1
+        if refreshed:
+            stats["refresh"] += 1
+        self._metrics[key] = stats
+
+    def get(self, path: str, base_url: str = BASE_URL) -> Response:
+        """Fetch a URL from the Somfy Protect API.
+
+        Args:
+            path (str): Request path.
+            base_url (str): Base URL for the request.
+
+        Returns:
+            Response: Requests response object.
+        """
+        LOGGER.debug("{}".format(_redact_url(f"{base_url}{path}")))
+        return self._request("get", path, base_url)
+
+    def post(self, path: str, *, payload: Dict[str, Any]) -> Response:
+        """Post data to the Somfy Protect API.
+
+        Args:
+            path (str): Request path.
+            payload (Dict[str, Any]): JSON payload.
+
+        Returns:
+            Response: Requests response object.
+        """
+        return self._request("post", path, json=payload)
+
+    def put(self, path: str, *, payload: Dict[str, Any]) -> Response:
+        """Put data to the Somfy Protect API.
+
+        Args:
+            path (str): Request path.
+            payload (Dict[str, Any]): JSON payload.
+
+        Returns:
+            Response: Requests response object.
+        """
+        return self._request("put", path, json=payload)
+
+    def get_sites(self) -> List[Site]:
+        """Get all sites.
+
+        Returns:
+            List[Site]: Sites returned by the API.
         """
         response = self.get("/v3/site")
         response.raise_for_status()
         return [Site(**s) for s in response.json().get("items")]
 
     def get_site(self, site_id: str) -> Site:
-        """Get Site
+        """Get a site.
 
         Args:
-            site_id (str): Site ID
+            site_id (str): Site ID.
 
 
         Returns:
-            Site: Site object
+            Site: Site returned by the API.
         """
         response = self.get(f"/v3/site/{site_id}")
         response.raise_for_status()
         return Site(**response.json())
 
-    def update_security_level(self, site_id: str, security_level: AvailableStatus) -> Dict:
-        """Set Alarm Security Level
+    def get_site_scenario(self, site_id: str) -> Dict[str, Any]:
+        """Get site scenarios.
 
         Args:
-            site_id (str): Site ID
-            security_level (AvailableStatus): Security Level
+            site_id (str): Site ID.
+
+
         Returns:
-            Dict: requests Response object
+            Dict[str, Any]: Scenario payload.
         """
-        security_level = {"status": security_level.lower()}
-        response = self.put(f"/v3/site/{site_id}/security", json=security_level)
+        response = self.get(f"/v4/api/site/{site_id}/device/all/scenario")
+        response.raise_for_status()
+        return response.json()
+
+    def update_security_level(
+        self, site_id: str, security_level: Union[AvailableStatus, str]
+    ) -> Dict:
+        """Set alarm security level.
+
+        Args:
+            site_id (str): Site ID.
+            security_level (Union[AvailableStatus, str]): Target security level.
+
+        Returns:
+            Dict[str, Any]: API response payload.
+        """
+        if isinstance(security_level, AvailableStatus):
+            status = security_level.name.lower()
+        elif isinstance(security_level, str):
+            status = security_level.strip().lower()
+            status_aliases = {
+                "armed_away": "armed",
+                "armed_night": "partial",
+            }
+            status = status_aliases.get(status, status)
+            valid_statuses = {
+                available_status.name.lower() for available_status in AvailableStatus
+            }
+            if status not in valid_statuses:
+                raise ValueError(f"Unknown security level {security_level}")
+        else:
+            raise ValueError(f"Unknown security level type {type(security_level)}")
+
+        payload = {"status": status}
+        response = self.put(f"/v3/site/{site_id}/security", payload=payload)
         response.raise_for_status()
         return response.json()
 
     def stop_alarm(self, site_id: str) -> Dict:
-        """Stop Current Alarm
+        """Stop the current alarm.
 
         Args:
-            site_id (str): Site ID
+            site_id (str): Site ID.
+
         Returns:
-            Dict: requests Response object
+            Dict[str, Any]: API response payload.
         """
-        response = self.put(f"/v3/site/{site_id}/alarm/stop", json={})
+        response = self.put(f"/v3/site/{site_id}/alarm/stop", payload={})
         response.raise_for_status()
         return response.json()
 
     def trigger_alarm(self, site_id: str, mode: str) -> Dict:
-        """Trigger Alarm
+        """Trigger an alarm.
 
         Args:
-            site_id (str): Site ID
-            mode (str): Mode (silent, alarm)
+            site_id (str): Site ID.
+            mode (str): Mode (silent, alarm).
+
         Returns:
-            Dict: requests Response object
+            Dict[str, Any]: API response payload.
         """
         if mode not in ["silent", "alarm"]:
             raise ValueError("Mode must be 'silent' or 'alarm'")
         payload = {"type": mode}
-        response = self.post(f"/v3/site/{site_id}/panic", json=payload)
+        response = self.post(f"/v3/site/{site_id}/panic", payload=payload)
         response.raise_for_status()
         return response.json()
 
@@ -134,21 +300,32 @@ class SomfyProtectApi:
         site_id: str,
         device_id: str,
         action: str,
+        video_backend: Optional[str] = None,
     ) -> Dict:
-        """Make an action on a Device
+        """Trigger a device action.
 
         Args:
-            site_id (str): Site ID
-            device_id (str): Device ID
-            action (str): Action
+            site_id (str): Site ID.
+            device_id (str): Device ID.
+            action (str): Action name.
+            video_backend (Optional[str]): Video backend to apply.
 
         Returns:
-            str: Task ID
+            Dict[str, Any]: API response payload.
         """
         if action not in ACTION_LIST:
             raise ValueError(f"Unknown action {action}")
 
-        response = self.post(f"/v3/site/{site_id}/device/{device_id}/action", json={"action": action})
+        if video_backend:
+            response = self.post(
+                f"/v3/site/{site_id}/device/{device_id}/action",
+                payload={"action": action, "video_backend": video_backend},
+            )
+        else:
+            response = self.post(
+                f"/v3/site/{site_id}/device/{device_id}/action",
+                payload={"action": action},
+            )
         response.raise_for_status()
         return response.json()
 
@@ -159,188 +336,325 @@ class SomfyProtectApi:
         device_label: str,
         settings: Dict,
     ) -> Dict:
-        """Update Device Settings
+        """Update device settings.
 
         Args:
-            site_id (str): Site ID
-            device_id (str): Device ID
-            device_label (str): Device Label
-            settings (Dict): Settings (as return by get_device)
+            site_id (str): Site ID.
+            device_id (str): Device ID.
+            device_label (str): Device label.
+            settings (Dict[str, Any]): Settings payload from get_device.
 
         Returns:
-            str: Task ID
+            Dict[str, Any]: API response payload.
         """
         if settings is None or device_label is None:
-            raise ValueError(f"Missing settings and/or device_label")
+            raise ValueError("Missing settings and/or device_label")
 
-        # Clean Settings Dict
-        settings.pop("object")
-        # settings.pop('disarmed')
-        # settings.pop('partial')
-        # settings.pop('armed')
+        settings = {key: value for key, value in settings.items() if key != "object"}
 
         payload = {"settings": settings, "label": device_label}
-        response = self.put(f"/v3/site/{site_id}/device/{device_id}", json=payload)
+        response = self.put(f"/v3/site/{site_id}/device/{device_id}", payload=payload)
         response.raise_for_status()
         return response.json()
 
-    def camera_snapshot(self, site_id: str, device_id: str) -> Device:
-        """Get Camera Snapshot
+    def camera_snapshot(self, site_id: str, device_id: str) -> Optional[Response]:
+        """Get a camera snapshot.
 
         Args:
-            site_id (str): Site ID
-            device_id (str): Site ID
+            site_id (str): Site ID.
+            device_id (str): Device ID.
 
         Returns:
-            Response: Response Image
+            Optional[Response]: Snapshot response when available.
         """
-        response = self.post(f"/video/site/{site_id}/device/{device_id}/snapshot", json={"refresh": 10})
+        response = self.post(
+            f"/video/site/{site_id}/device/{device_id}/snapshot",
+            payload={"refresh": 10},
+        )
         response.raise_for_status()
-        # path = "file.jpeg"
         if response.status_code == 200:
-            # with open(path, "wb") as f:
-            #    for chunk in response:
-            #        f.write(chunk)
             return response
+        return None
 
-    def camera_refresh_snapshot(self, site_id: str, device_id: str) -> Device:
-        """Get Camera Snapshot
+    def camera_refresh_snapshot(self, site_id: str, device_id: str) -> Dict[str, Any]:
+        """Request a camera snapshot refresh.
 
         Args:
-            site_id (str): Site ID
-            device_id (str): Site ID
+            site_id (str): Site ID.
+            device_id (str): Device ID.
 
         Returns:
-            Task: Somfy Task
+            Dict[str, Any]: API response payload.
         """
-        response = self.post(f"/video/site/{site_id}/device/{device_id}/refresh-snapshot", json={})
+        response = self.post(
+            f"/video/site/{site_id}/device/{device_id}/refresh-snapshot",
+            payload={},
+        )
         response.raise_for_status()
         return response.json()
 
-    def get_devices(self, site_id: str, category: Optional[Category] = None) -> List[Device]:
-        """List Devices from a Site ID
+    def get_devices(
+        self, site_id: str, category: Optional[Category] = None
+    ) -> List[Device]:
+        """List devices for a site.
 
         Args:
-            site_id (Optional[str], optional): Site ID. Defaults to None.
-            category (Optional[Category], optional): [description]. Defaults to None.
+            site_id (str): Site ID.
+            category (Optional[Category]): Filter by category.
 
         Returns:
-            List[Device]: List of Device object
+            List[Device]: Devices returned by the API.
         """
         devices = []  # type: List[Device]
         response = self.get(f"/v3/site/{site_id}/device")
-        try:
-            content = response.json()
-        except JSONDecodeError:
-            response.raise_for_status()
-
-        devices += [
-            Device(**d)
-            for d in content.get("items")
-            if category is None or category.value.lower() in Device(**d).device_definition.get("label").lower()
-        ]
+        response.raise_for_status()
+        content = response.json()
+        for device_data in content.get("items"):
+            device = Device(**device_data)
+            if category is None:
+                devices.append(device)
+                continue
+            label = device.device_definition.get("label") or ""
+            if category.value.lower() in label.lower():
+                devices.append(device)
 
         return devices
 
     def get_device(self, site_id: str, device_id: str) -> Device:
-        """Get Device details
+        """Get device details.
 
         Args:
-            site_id (str): Site ID
-            device_id (str): Site ID
+            site_id (str): Site ID.
+            device_id (str): Device ID.
 
         Returns:
-            Device: Device object
+            Device: Device returned by the API.
         """
         response = self.get(f"/v3/site/{site_id}/device/{device_id}")
         response.raise_for_status()
         return Device(**response.json())
 
-    def get(self, path: str) -> Response:
-        """Fetch an URL from the Somfy Protect API.
+    def get_users(self, site_id: str) -> List[User]:
+        """List users for a site.
 
         Args:
-            path (str): Path to request
+            site_id (str): Site ID.
 
         Returns:
-            Response: requests Response object
+            List[User]: Users returned by the API.
         """
-        return self._request("get", path)
+        response = self.get(f"/v3/site/{site_id}/user")
+        LOGGER.debug("Users response status: {}".format(response.status_code))
+        response.raise_for_status()
+        return [User(**s) for s in response.json().get("items")]
 
-    def post(self, path: str, *, json: Dict[str, Any]) -> Response:
-        """Post data to the Somfy Protect API.
+    def get_user(self, site_id: str, user_id: str) -> Dict[str, Any]:
+        """Get user details.
 
         Args:
-            path (str): Path to request
-            json (Dict[str, Any]): Data in json format
+            site_id (str): Site ID.
+            user_id (str): User ID.
 
         Returns:
-            Response: requests Response object
+            Dict[str, Any]: API response payload.
         """
-        return self._request("post", path, json=json)
+        response = self.get(f"/v3/site/{site_id}/user/{user_id}")
+        LOGGER.debug("User response status: {}".format(response.status_code))
+        response.raise_for_status()
+        return response.json()
 
-    def put(self, path: str, *, json: Dict[str, Any]) -> Response:
-        """Put data to the Somfy Protect API.
-
-        Args:
-            path (str): Path to request
-            json (Dict[str, Any]): Data in json format
-
-        Returns:
-            Response: requests Response object
-        """
-        print(json)
-        return self._request("put", path, json=json)
-
-    def request_token(
+    def action_user(
         self,
-    ) -> Dict[str, str]:
-        """Generic method for fetching a Somfy Protect access token.
-
-        Returns:
-            Dict[str, str]: Token
-        """
-
-        return self._oauth.fetch_token(
-            SOMFY_PROTECT_TOKEN,
-            username=self.username,
-            password=self.password,
-            client_id=self.client_id,
-            client_secret=self.client_secret,
-            include_client_id=True,
-        )
-
-    def refresh_tokens(self) -> Dict[str, Union[str, int]]:
-        """Refresh and return new Somfy tokens.
-
-        Returns:
-            Dict[str, Union[str, int]]: Token
-        """
-        token = self._oauth.refresh_token(SOMFY_PROTECT_TOKEN)
-
-        if self.token_updater is not None:
-            self.token_updater(token)
-
-        return token
-
-    def _request(self, method: str, path: str, **kwargs: Any) -> Response:
-        """Make a request.
-
-        We don't use the built-in token refresh mechanism of OAuth2 session because
-        we want to allow overriding the token refresh logic.
+        site_id: str,
+        user_id: str,
+        action: str,
+    ) -> Dict:
+        """Trigger a user action.
 
         Args:
-            method (str): HTTP Methid
-            path (str): Path to request
+            site_id (str): Site ID.
+            user_id (str): User ID.
+            action (str): Action name.
 
         Returns:
-            Response: requests Response object
+            Dict[str, Any]: API response payload.
         """
+        if action not in ACTION_LIST:
+            raise ValueError(f"Unknown action {action}")
 
-        url = f"{BASE_URL}{path}"
+        response = self.post(
+            f"/v3/site/{site_id}/user/{user_id}/action",
+            payload={"action": action},
+        )
+        response.raise_for_status()
+        return response.json()
+
+    def get_scenarios_core(
+        self,
+        site_id: str,
+    ):
+        """Get scenario core details.
+
+        Args:
+            site_id (str): Site ID.
+
+        Returns:
+            Dict[str, Any]: API response payload.
+        """
+        response = self.get(f"/v3/site/{site_id}/scenario-core")
+        response.raise_for_status()
+        return response.json()
+
+    def get_scenarios(
+        self,
+        site_id: str,
+    ):
+        """Get scenarios.
+
+        Args:
+            site_id (str): Site ID.
+
+        Returns:
+            Dict[str, Any]: API response payload.
+        """
+        response = self.get(f"/v3/site/{site_id}/scenario")
+        response.raise_for_status()
+        return response.json()
+
+    def test_siren(self, site_id: str, device_id: str, sound: str) -> Dict:
+        """Test a siren.
+
+        Args:
+            site_id (str): Site ID.
+            device_id (str): Device ID.
+            sound (str): Sound (smokeExtended, siren1s, armed, disarmed, intrusion, ok).
+
+        Returns:
+            Dict[str, Any]: API response payload.
+        """
+        if sound not in SIREN_TEST_SOUNDS:
+            raise ValueError("Sound value is not valid")
+        response = self.post(
+            f"/v3/site/{site_id}/device/{device_id}/sound/{sound}", payload={}
+        )
+        response.raise_for_status()
+        return response.json()
+
+    def get_history(
+        self,
+        site_id: str,
+    ):
+        """Get site history.
+
+        Args:
+            site_id (str): Site ID.
+
+        Returns:
+            List[Dict[str, Any]]: History items.
+        """
+        response = self.get(f"/v3/site/{site_id}/history")
+        response.raise_for_status()
+        return response.json().get("items")
+
+    def get_device_events(
+        self,
+        site_id: str,
+        device_id: str,
+    ):
+        """Get device events.
+
+        Args:
+            site_id (str): Site ID.
+            device_id (str): Device ID.
+
+        Returns:
+            Dict[str, Any]: API response payload.
+        """
+        token = self.sso.get_token().get("access_token")
+        if not token:
+            LOGGER.error("Missing access token for device events")
+            return {}
+        response = self.get(
+            f"/event/site/{site_id}/device/{device_id}/events?access_token={token}",
+            base_url=VIDEO_URL,
+        )
+        LOGGER.debug("Device events response status: {}".format(response.status_code))
+        response.raise_for_status()
+        return response.json()
+
+    def trigger_access(
+        self,
+        site_id: str,
+        device_id: str,
+        access: str,
+    ) -> Dict:
+        """Trigger a device access action.
+
+        Args:
+            site_id (str): Site ID.
+            device_id (str): Device ID.
+            access (str): Access action.
+
+        Returns:
+            Dict[str, Any]: API response payload.
+        """
+        if access not in ACCESS_LIST:
+            raise ValueError(f"Unknown action {access}")
+
+        response = self.post(
+            f"/v3/site/{site_id}/device/{device_id}/access/trigger",
+            payload={"type": access},
+        )
+        response.raise_for_status()
+        return response.json()
+
+
+def video_ca_bundle() -> str:
+    """Build, once, a CA bundle made of certifi plus the root still used by video.myfox.io.
+
+    The bundle is written to the temporary directory so requests can verify the video API
+    without trusting the extra root for any other host.
+
+    Returns:
+        str: Path of the combined CA bundle, or certifi's bundle when the extra root is missing.
+    """
+    global _VIDEO_CA_BUNDLE  # pylint: disable=global-statement
+    with _VIDEO_CA_BUNDLE_LOCK:
+        if _VIDEO_CA_BUNDLE and os.path.isfile(_VIDEO_CA_BUNDLE):
+            return _VIDEO_CA_BUNDLE
         try:
-            return getattr(self._oauth, method)(url, **kwargs)
-        except TokenExpiredError:
-            self._oauth.token = self.refresh_tokens()
+            with open(certifi.where(), "r", encoding="ascii") as certifi_file:
+                bundle = certifi_file.read()
+            with open(VIDEO_EXTRA_CA, "r", encoding="ascii") as extra_file:
+                bundle = f"{bundle.rstrip()}\n{extra_file.read()}"
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="ascii",
+                prefix="somfy_video_ca_",
+                suffix=".pem",
+                delete=False,
+            ) as bundle_file:
+                bundle_file.write(bundle)
+        except OSError as e:
+            LOGGER.warning(f"Unable to build the video CA bundle, using certifi: {e}")
+            return certifi.where()
+        _VIDEO_CA_BUNDLE = bundle_file.name
+        return _VIDEO_CA_BUNDLE
 
-            return getattr(self._oauth, method)(url, **kwargs)
+
+def _redact_url(url: str) -> str:
+    parsed = urlparse(url)
+    query = parse_qs(parsed.query)
+    if "access_token" in query:
+        query["access_token"] = ["****"]
+    redacted_query = urlencode(query, doseq=True)
+    return urlunparse(
+        (
+            parsed.scheme,
+            parsed.netloc,
+            parsed.path,
+            parsed.params,
+            redacted_query,
+            parsed.fragment,
+        )
+    )
