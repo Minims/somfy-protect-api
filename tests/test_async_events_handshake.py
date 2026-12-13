@@ -270,6 +270,92 @@ async def test_handshake_network_failure_updates_shared_diagnostics() -> None:
     assert budget.diagnostics()["network_failures"] == 1
 
 
+async def test_cancellation_waiting_for_budget_leaves_no_temporary_session():
+    budget = RequestBudget()
+    stream = events.EventStream(AsyncMock(), budget)
+    entered = asyncio.Event()
+    temporary_sessions = []
+    original_init = ClientSession.__init__
+
+    def observe_init(session, *args, **kwargs):
+        original_init(session, *args, **kwargs)
+        temporary_sessions.append(session)
+
+    async def connect(session):
+        entered.set()
+        await stream._connect(session, TOKEN)
+
+    async with ClientSession() as session, budget.lock:
+        with patch.object(ClientSession, "__init__", observe_init):
+            connection = asyncio.create_task(connect(session))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                connection.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await connection
+                assert all(temporary.closed for temporary in temporary_sessions)
+                assert not session.closed
+                assert budget.requests == budget.network_failures == 0
+            finally:
+                connection.cancel()
+                await asyncio.gather(connection, return_exceptions=True)
+                for temporary in temporary_sessions:
+                    await temporary.close()
+
+
+@pytest.mark.parametrize("expire", [True, False], ids=["outer-timeout", "cancelled"])
+async def test_admitted_handshake_timeout_accounting(monkeypatch, expire):
+    received = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handler(request):
+        received.set()
+        await release.wait()
+        return web.Response(status=503)
+
+    async def expire_after_admission(awaitable, timeout):
+        assert timeout == 10
+        handshake = asyncio.ensure_future(awaitable)
+        try:
+            await asyncio.wait_for(received.wait(), 2)
+            return await asyncio.wait_for(handshake, 0)
+        finally:
+            handshake.cancel()
+            await asyncio.gather(handshake, return_exceptions=True)
+
+    if expire:
+        monkeypatch.setattr(
+            events,
+            "asyncio",
+            SimpleNamespace(wait_for=expire_after_admission, TimeoutError=asyncio.TimeoutError),
+        )
+
+    budget = RequestBudget()
+    stream = events.EventStream(AsyncMock(), budget)
+    async with local_server(handler) as base_url:
+        with patch.object(events, "_ENDPOINT", URL(f"{base_url}/events")):
+            async with ClientSession() as session:
+                connection = asyncio.create_task(stream._connect(session, TOKEN))
+                try:
+                    await asyncio.wait_for(received.wait(), 2)
+                    if expire:
+                        with pytest.raises(asyncio.TimeoutError):
+                            await connection
+                    else:
+                        connection.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await connection
+                finally:
+                    release.set()
+                    connection.cancel()
+                    await asyncio.gather(connection, return_exceptions=True)
+
+    assert budget.requests == 1
+    assert budget.network_failures == int(expire)
+    assert not budget.status_codes
+    assert not budget.lock.locked()
+
+
 async def test_disconnect_retries_through_listener_not_aiohttp(
     monkeypatch,
 ) -> None:

@@ -131,68 +131,49 @@ class EventStream:
         self, session: ClientSession, token: Token
     ) -> _ConnectionContext:
         recorded = False
-        requests = 0
 
         async def single_handshake(request, handler):
-            nonlocal recorded, requests
+            nonlocal recorded
             if self._validate is not None:
                 self._validate(token)
-            requests += 1
             self._budget.requests += 1
+            response = await _single_send(request, handler)
+            recorded = True
             try:
-                response = await _single_send(request, handler)
-                recorded = True
-                try:
-                    self._budget.record(response.status, response.headers)
-                except BaseException:
-                    response.close()
-                    raise
-                return response
-            except (
-                SomfyConnectionError,
-                ClientError,
-                OSError,
-                asyncio.TimeoutError,
-            ):
-                self._budget.network_failures += 1
-                self._budget.checkpoint()
+                self._budget.record(response.status, response.headers)
+            except BaseException:
+                response.close()
                 raise
+            return response
 
-        prepared: ClientSession | None = None
-        if isinstance(session, ClientSession):
-            connector = session.connector
-            if connector is None:
-                raise ProtocolError("Somfy event session is closed")
-            prepared = ClientSession(
-                connector=connector,
-                connector_owner=False,
-                cookie_jar=session.cookie_jar,
-                headers=session.headers,
-                skip_auto_headers=session.skip_auto_headers,
-                auth=session.auth,
-                trust_env=session.trust_env,
-                raise_for_status=session.raise_for_status,
-                timeout=session.timeout,
-                trace_configs=session.trace_configs,
-                middlewares=(single_handshake,),
-            )
-            target = prepared
-        else:
-            target = session
-        socket: ClientWebSocketResponse | None = None
         async with self._budget.lock:
-            if self._budget.cooldown > 0:
-                if prepared is not None:
-                    await prepared.close()
-                raise RateLimitError(self._budget.cooldown)
+            if (remaining := self._budget.cooldown) > 0:
+                raise RateLimitError(remaining)
             if self._validate is not None:
-                try:
-                    self._validate(token)
-                except BaseException:
-                    if prepared is not None:
-                        await prepared.close()
-                    raise
-            if prepared is None:
+                self._validate(token)
+
+            prepared: ClientSession | None = None
+            socket: ClientWebSocketResponse | None = None
+            if isinstance(session, ClientSession):
+                connector = session.connector
+                if connector is None:
+                    raise ProtocolError("Somfy event session is closed")
+                prepared = ClientSession(
+                    connector=connector,
+                    connector_owner=False,
+                    cookie_jar=session.cookie_jar,
+                    headers=session.headers,
+                    skip_auto_headers=session.skip_auto_headers,
+                    auth=session.auth,
+                    trust_env=session.trust_env,
+                    raise_for_status=session.raise_for_status,
+                    timeout=session.timeout,
+                    trace_configs=session.trace_configs,
+                    middlewares=(single_handshake,),
+                )
+                target = prepared
+            else:
+                target = session
                 self._budget.requests += 1
             try:
                 socket = await asyncio.wait_for(
@@ -219,9 +200,7 @@ class EventStream:
                 OSError,
                 asyncio.TimeoutError,
             ):
-                if not requests:
-                    self._budget.network_failures += 1
-                    self._budget.checkpoint()
+                self._budget.network_failures += 1
                 raise
             finally:
                 if prepared is not None and socket is None:
