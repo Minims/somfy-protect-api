@@ -198,8 +198,10 @@ class SomfyClient:
         self._refresh_task: asyncio.Task[Token] | None = None
         self._media_lock = asyncio.Lock()
         self._media_sequence = 0
+        self._shutter_intent: dict[tuple[str, str], int] = {}
         self._closing: dict[tuple[str, str], int] = {}
         self._close_sent: dict[tuple[str, str], int] = {}
+        self._rejected_token: Token | None = None
         self._closed = False
 
     def diagnostics(self) -> dict[str, int | dict[str, int]]:
@@ -214,6 +216,7 @@ class SomfyClient:
             token = await self._transport.exchange(username=username, password=password)
             self._check_open()
             self._token = token
+            self._rejected_token = None
             # Verify credentials against REST as well as OAuth.
         items_payload(await self._rest(protocol.list_sites()))
         assert self._token is not None
@@ -223,6 +226,7 @@ class SomfyClient:
         """Prevent new calls and writes from requests completing after unload."""
         self._closed = True
         self._token = None
+        self._rejected_token = None
         self._save_token = None
         if self._refresh_task is not None:
             self._refresh_task.cancel()
@@ -239,10 +243,17 @@ class SomfyClient:
         current = self._token
         if current is None:
             raise AuthenticationError("Somfy session is missing")
-        if current is not rejected and current.expires_at > time.time() + 30:
+        if (
+            current is not rejected
+            and current is not self._rejected_token
+            and current.expires_at > time.time() + 30
+        ):
             return current
         task = asyncio.create_task(
-            self._refresh(current, rejected=current is rejected)
+            self._refresh(
+                current,
+                rejected=current is rejected or current is self._rejected_token,
+            )
         )
         task.add_done_callback(self._consume_refresh_result)
         self._refresh_task = task
@@ -278,6 +289,7 @@ class SomfyClient:
                 raise
             self._check_open()
             self._token = token
+            self._rejected_token = None
             if self._save_token is not None:
                 self._save_token(token.store())
             return token
@@ -287,19 +299,27 @@ class SomfyClient:
         request: protocol.Request,
         *,
         image: bool = False,
+        dispatched: Callable[[], None] | None = None,
     ) -> bytes:
         method, path, payload = request
         token = await self._authorize()
         try:
-            body = await self._transport.rest(token, method, path, payload=payload, image=image)
+            kwargs = {"dispatched": dispatched} if dispatched is not None else {}
+            body = await self._transport.rest(
+                token, method, path, payload=payload, image=image, **kwargs
+            )
         except AuthenticationError:
+            if self._token is token:
+                self._rejected_token = token
             if method != "GET":
                 # Never repeat a command automatically after it has been sent.
                 raise CommandError(
                     "Somfy rejected the operation. Refresh and retry manually."
                 ) from None
             token = await self._authorize(rejected=token)
-            body = await self._transport.rest(token, method, path, payload=payload, image=image)
+            body = await self._transport.rest(
+                token, method, path, payload=payload, image=image, **kwargs
+            )
         self._check_open()
         return body
 
@@ -336,17 +356,21 @@ class SomfyClient:
         sequence = self._media_sequence
         if closed:
             self._closing[key] = sequence
-            self._close_sent.pop(key, None)
+        self._close_sent.pop(key, None)
+        self._shutter_intent[key] = sequence
         return sequence
 
     def _record_shutter_command(
         self, key: tuple[str, str], sequence: int, *, closed: bool
     ) -> None:
         if closed:
-            if self._closing.get(key) == sequence:
+            if (
+                self._closing.get(key) == sequence
+                and self._shutter_intent.get(key) == sequence
+            ):
                 self._close_sent[key] = sequence
             return
-        if self._closing.get(key, sequence) <= sequence:
+        if self._shutter_intent.get(key) == sequence:
             self._closing.pop(key, None)
             self._close_sent.pop(key, None)
 
@@ -371,16 +395,18 @@ class SomfyClient:
         key = (site_id, device_id)
         sequence = self._reserve_shutter_intent(key, closed=closed)
         async with self._media_lock:
-            try:
-                await self._rest(
-                    protocol.device_action(
-                        site_id, device_id, "shutter_close" if closed else "shutter_open"
+            await self._rest(
+                protocol.device_action(
+                    site_id, device_id, "shutter_close" if closed else "shutter_open"
+                ),
+                dispatched=(
+                    lambda: self._record_shutter_command(
+                        key, sequence, closed=True
                     )
                 )
-            except (ConnectionError, asyncio.CancelledError):
-                if closed:
-                    self._record_shutter_command(key, sequence, closed=True)
-                raise
+                if closed
+                else None,
+            )
             self._record_shutter_command(key, sequence, closed=closed)
 
     async def _camera(self, site_id: str, device_id: str) -> Device | None:

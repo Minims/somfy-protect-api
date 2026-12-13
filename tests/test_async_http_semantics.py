@@ -20,7 +20,10 @@ from somfy_protect_api._async_transport import (
 )
 from somfy_protect_api.async_client import SecurityLevel, SomfyClient
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [
+    pytest.mark.asyncio,
+    pytest.mark.allow_hosts(["127.0.0.1"]),
+]
 
 
 @asynccontextmanager

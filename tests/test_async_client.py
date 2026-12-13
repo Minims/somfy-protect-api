@@ -217,12 +217,16 @@ async def test_get_retries_one_connection_error(http, stored_token):
         ),
     ],
 )
-async def test_commands_are_never_retried(http, stored_token, response, error):
+async def test_commands_are_never_retried(
+    http, stored_token, fresh_token, response, error
+):
     """Even ambiguous errors must never repeat an alarm or shutter command."""
     alarm_url = f"{SITE}/fixture-site/security"
     shutter_url = f"{DEVICE}/action"
     http.put(alarm_url, **response)
     http.post(shutter_url, **response)
+    if response == {"status": 401}:
+        http.post(OAUTH, payload=fresh_token)
     async with ClientSession() as session:
         client = SomfyClient(session, stored_token)
         with pytest.raises(error):
@@ -235,7 +239,7 @@ async def test_commands_are_never_retried(http, stored_token, response, error):
     assert len(alarm) == len(shutter) == 1
     assert alarm[0].kwargs["json"] == {"status": "partial"}
     assert shutter[0].kwargs["json"] == {"action": "shutter_close"}
-    assert not requests(http, "POST", OAUTH)
+    assert len(requests(http, "POST", OAUTH)) == int(response == {"status": 401})
 
 
 @pytest.mark.parametrize(("shutter", "lost"), [("closed", False), (None, False), ("opened", True)])
@@ -298,8 +302,20 @@ async def test_pending_close_blocks_stale_open_state(http, stored_token, respons
     async with ClientSession() as session:
         client = SomfyClient(session, stored_token)
         if "exception" in response:
-            with pytest.raises(SomfyConnectionError):
-                await client.set_shutter("fixture-site", "fixture-device", closed=True)
+            transport_rest = client._transport.rest
+
+            async def dispatched_failure(*args, dispatched=None, **kwargs):
+                assert dispatched is not None
+                dispatched()
+                return await transport_rest(*args, **kwargs)
+
+            with (
+                patch.object(client._transport, "rest", dispatched_failure),
+                pytest.raises(SomfyConnectionError),
+            ):
+                await client.set_shutter(
+                    "fixture-site", "fixture-device", closed=True
+                )
         else:
             await client.set_shutter("fixture-site", "fixture-device", closed=True)
         assert await client.snapshot("fixture-site", "fixture-device") is None
@@ -431,7 +447,12 @@ async def test_cancelled_or_failed_close_intent_remains_safe(stored_token):
     client._media_lock.release()
     assert client._closing[key] == 1
 
-    client._rest = AsyncMock(side_effect=SomfyConnectionError("fixture"))
+    async def failed_after_dispatch(*args, dispatched=None, **kwargs):
+        assert dispatched is not None
+        dispatched()
+        raise SomfyConnectionError("fixture")
+
+    client._rest = AsyncMock(side_effect=failed_after_dispatch)
     with pytest.raises(SomfyConnectionError):
         await client.set_shutter(key[0], key[1], closed=True)
     assert client._closing[key] == 2
@@ -451,7 +472,64 @@ async def test_failed_open_does_not_clear_close_intent(stored_token):
         await client.set_shutter(key[0], key[1], closed=False)
 
     assert client._closing == {key: 1}
-    assert client._close_sent == {key: 1}
+    assert key not in client._close_sent
+
+
+async def test_pending_open_invalidates_older_close_confirmation(stored_token):
+    """A stale CLOSED response cannot clear a close while opening is pending."""
+    key = ("fixture-site", "fixture-device")
+    client = SomfyClient(Mock(), stored_token)
+    open_started = asyncio.Event()
+    release_open = asyncio.Event()
+
+    async def rest(request, **kwargs):
+        if request.payload == {"action": "shutter_open"}:
+            open_started.set()
+            await release_open.wait()
+            raise SomfyConnectionError("fixture network error")
+        return b""
+
+    client._rest = rest
+    await client.set_shutter(key[0], key[1], closed=True)
+    opening = asyncio.create_task(
+        client.set_shutter(key[0], key[1], closed=False)
+    )
+    await asyncio.wait_for(open_started.wait(), 2)
+    client._record_shutter_state(key, ShutterState.CLOSED, {key: 1})
+
+    assert client._closing == {key: 1}
+    assert key not in client._close_sent
+
+    release_open.set()
+    with pytest.raises(SomfyConnectionError):
+        await opening
+    client._camera = AsyncMock(
+        return_value=Mock(shutter=ShutterState.OPEN, online=True)
+    )
+    assert await client.snapshot(key[0], key[1]) is None
+
+
+async def test_close_cancelled_before_dispatch_remains_latched(stored_token):
+    """Cancellation before HTTP dispatch cannot create a closed confirmation."""
+    key = ("fixture-site", "fixture-device")
+    client = SomfyClient(Mock(), stored_token)
+    waiting = asyncio.Event()
+
+    async def rest(token, method, path, *, dispatched=None, **kwargs):
+        waiting.set()
+        await asyncio.Event().wait()
+
+    client._transport.rest = rest
+    closing = asyncio.create_task(
+        client.set_shutter(key[0], key[1], closed=True)
+    )
+    await asyncio.wait_for(waiting.wait(), 2)
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+
+    assert client._closing == {key: 1}
+    assert key not in client._close_sent
 
 
 async def test_stale_closed_response_cannot_clear_newer_close(stored_token):
@@ -542,3 +620,28 @@ async def test_refresh_uses_replacement_token_when_it_also_needs_refresh(
     assert result is refreshed
     assert client._token is refreshed
     client._transport.exchange.assert_awaited_once_with(previous=replacement)
+
+
+async def test_rejected_command_refreshes_before_next_dispatch(stored_token):
+    """A command 401 refreshes the next operation without replaying the command."""
+    client = SomfyClient(Mock(), stored_token)
+    rejected = client._token
+    assert rejected is not None
+    fresh = type(rejected)(
+        "fixture-new-access",
+        "fixture-new-refresh",
+        time.time() + 3600,
+    )
+    client._transport.rest = AsyncMock(
+        side_effect=[AuthenticationError("fixture rejected"), b""]
+    )
+    client._transport.exchange = AsyncMock(return_value=fresh)
+
+    with pytest.raises(CommandError):
+        await client.set_security("fixture-site", SecurityLevel.PARTIAL)
+    await client.set_security("fixture-site", SecurityLevel.PARTIAL)
+
+    client._transport.exchange.assert_awaited_once_with(previous=rejected)
+    assert [
+        call.args[0] for call in client._transport.rest.await_args_list
+    ] == [rejected, fresh]

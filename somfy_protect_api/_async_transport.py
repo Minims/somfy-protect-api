@@ -311,6 +311,7 @@ class Transport:
         payload: dict[str, Any] | None = None,
         form: dict[str, str] | None = None,
         image: bool = False,
+        dispatched: Callable[[], None] | None = None,
     ) -> tuple[int, str, bytes]:
         async with self._budget.lock:
             if (remaining := self._budget.cooldown) > 0:
@@ -318,7 +319,13 @@ class Transport:
             self._budget.requests += 1
             try:
                 return await self._request_locked(
-                    method, url, token=token, payload=payload, form=form, image=image
+                    method,
+                    url,
+                    token=token,
+                    payload=payload,
+                    form=form,
+                    image=image,
+                    dispatched=dispatched,
                 )
             except _ServerError:
                 raise
@@ -338,10 +345,21 @@ class Transport:
         payload: dict[str, Any] | None,
         form: dict[str, str] | None,
         image: bool,
+        dispatched: Callable[[], None] | None,
     ) -> tuple[int, str, bytes]:
         headers = {"User-Agent": "Somfy Protect"}
         if token:
             headers["Authorization"] = f"Bearer {token.access}"
+        middlewares = (_single_send,)
+        if dispatched is not None:
+
+            async def dispatched_send(
+                request: ClientRequest, handler: ClientHandlerType
+            ) -> ClientResponse:
+                dispatched()
+                return await _single_send(request, handler)
+
+            middlewares = (dispatched_send,)
         try:
             async with self._session.request(
                 method,
@@ -352,7 +370,7 @@ class Transport:
                 timeout=TIMEOUT,
                 allow_redirects=False,
                 raise_for_status=False,
-                middlewares=(_single_send,),
+                middlewares=middlewares,
             ) as response:
                 status = response.status
                 self._budget.record(status, response.headers)
@@ -429,13 +447,19 @@ class Transport:
         *,
         payload: dict[str, Any] | None = None,
         image: bool = False,
+        dispatched: Callable[[], None] | None = None,
     ) -> bytes:
         """Call a fixed Somfy cloud endpoint with bounded read-only retry."""
         attempts = 3 if method == "GET" else 1
         for attempt in range(attempts):
             try:
                 status, content_type, body = await self._request(
-                    method, f"{BASE_URL}{path}", token=token, payload=payload, image=image
+                    method,
+                    f"{BASE_URL}{path}",
+                    token=token,
+                    payload=payload,
+                    image=image,
+                    dispatched=dispatched,
                 )
                 break
             except ConnectionError:

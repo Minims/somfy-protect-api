@@ -131,4 +131,5 @@ Refresh never falls back to a password grant. Share a RequestBudget across
 clients when they share a quota. Do not retry a dispatched control command.
 
 For offline testing, install `python -m pip install -e '.[async]' pytest pytest-asyncio aioresponses pytest-socket`
-and run `python -m pytest --disable-socket --allow-unix-socket`.
+and run
+`python -m pytest --disable-socket --allow-unix-socket --allow-hosts=127.0.0.1`.
