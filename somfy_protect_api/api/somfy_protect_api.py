@@ -195,13 +195,17 @@ class SomfyProtectApi:
         """
         return self._request("put", path, json=payload)
 
+    def _send_protocol_request(self, request: protocol.Request) -> Response:
+        kwargs = {"json": request.payload} if request.payload is not None else {}
+        return self._request(request.method.lower(), request.path, **kwargs)
+
     def get_sites(self) -> List[Site]:
         """Get all sites.
 
         Returns:
             List[Site]: Sites returned by the API.
         """
-        response = self.get(protocol.list_sites().path)
+        response = self._send_protocol_request(protocol.list_sites())
         response.raise_for_status()
         return [Site(**s) for s in response.json().get("items")]
 
@@ -215,7 +219,7 @@ class SomfyProtectApi:
         Returns:
             Site: Site returned by the API.
         """
-        response = self.get(protocol.get_site(site_id).path)
+        response = self._send_protocol_request(protocol.get_site(site_id))
         response.raise_for_status()
         return Site(**response.json())
 
@@ -263,7 +267,7 @@ class SomfyProtectApi:
             raise ValueError(f"Unknown security level type {type(security_level)}")
 
         request = protocol.set_security(site_id, status)
-        response = self.put(request.path, payload=request.payload)
+        response = self._send_protocol_request(request)
         response.raise_for_status()
         return response.json()
 
@@ -319,7 +323,7 @@ class SomfyProtectApi:
             raise ValueError(f"Unknown action {action}")
 
         request = protocol.device_action(site_id, device_id, action, video_backend)
-        response = self.post(request.path, payload=request.payload)
+        response = self._send_protocol_request(request)
         response.raise_for_status()
         return response.json()
 
@@ -362,7 +366,7 @@ class SomfyProtectApi:
             Optional[Response]: Snapshot response when available.
         """
         request = protocol.snapshot(site_id, device_id)
-        response = self.post(request.path, payload=request.payload)
+        response = self._send_protocol_request(request)
         response.raise_for_status()
         if response.status_code == 200:
             return response
@@ -379,7 +383,7 @@ class SomfyProtectApi:
             Dict[str, Any]: API response payload.
         """
         request = protocol.snapshot(site_id, device_id, refresh=True)
-        response = self.post(request.path, payload=request.payload)
+        response = self._send_protocol_request(request)
         response.raise_for_status()
         return response.json()
 
@@ -396,7 +400,7 @@ class SomfyProtectApi:
             List[Device]: Devices returned by the API.
         """
         devices = []  # type: List[Device]
-        response = self.get(protocol.list_devices(site_id).path)
+        response = self._send_protocol_request(protocol.list_devices(site_id))
         response.raise_for_status()
         content = response.json()
         for device_data in content.get("items"):
@@ -420,7 +424,7 @@ class SomfyProtectApi:
         Returns:
             Device: Device returned by the API.
         """
-        response = self.get(protocol.get_device(site_id, device_id).path)
+        response = self._send_protocol_request(protocol.get_device(site_id, device_id))
         response.raise_for_status()
         return Device(**response.json())
 
