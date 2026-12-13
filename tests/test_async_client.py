@@ -13,6 +13,7 @@ from somfy_protect_api._async_transport import (
     CommandError,
     ProtocolError,
     RateLimitError,
+    RequestBudget,
     SomfyError,
     Transport,
 )
@@ -86,31 +87,16 @@ async def test_connectivity_timestamps(http, stored_token, online_at, offline_at
 
 async def test_simultaneous_rejections_refresh_once(http, stored_token, fresh_token):
     """Two reads rejected with the same old access token share one refresh."""
-    both_rejected = asyncio.Event()
     exchange_saves = Mock()
-    rest = Transport.rest
-    rejections = 0
 
-    async def synchronize_rejections(self, token, *args, **kwargs):
-        nonlocal rejections
-        try:
-            return await rest(self, token, *args, **kwargs)
-        except AuthenticationError:
-            rejections += 1
-            if rejections == 2:
-                both_rejected.set()
-            await both_rejected.wait()
-            raise
-
-    http.get(SITE, status=401, repeat=2)
+    http.get(SITE, status=401)
     http.post(OAUTH, payload=fresh_token)
     http.get(SITE, payload={"items": []}, repeat=2)
     async with ClientSession() as session:
         client = SomfyClient(session, stored_token, exchange_saves)
-        with patch.object(Transport, "rest", synchronize_rejections):
-            first, second = await asyncio.wait_for(
-                asyncio.gather(client.inventory(), client.inventory()), 2
-            )
+        first, second = await asyncio.wait_for(
+            asyncio.gather(client.inventory(), client.inventory()), 2
+        )
 
     assert first == second
     assert len(requests(http, "POST", OAUTH)) == 1
@@ -119,7 +105,6 @@ async def test_simultaneous_rejections_refresh_once(http, stored_token, fresh_to
     assert form["refresh_token"] == stored_token["refresh_token"]
     assert "password" not in form
     assert [call.kwargs["headers"]["Authorization"] for call in requests(http, "GET", SITE)] == [
-        "Bearer fixture-access",
         "Bearer fixture-access",
         "Bearer fixture-rotated-access",
         "Bearer fixture-rotated-access",
@@ -304,9 +289,7 @@ async def test_pending_close_blocks_stale_open_state(http, stored_token, respons
         if "exception" in response:
             transport_rest = client._transport.rest
 
-            async def dispatched_failure(*args, dispatched=None, **kwargs):
-                assert dispatched is not None
-                dispatched()
+            async def dispatched_failure(*args, **kwargs):
                 return await transport_rest(*args, **kwargs)
 
             with (
@@ -321,8 +304,8 @@ async def test_pending_close_blocks_stale_open_state(http, stored_token, respons
         assert await client.snapshot("fixture-site", "fixture-device") is None
         assert await client.snapshot("fixture-site", "fixture-device") is None
         assert not requests(http, "POST", SNAPSHOT)
-        assert await client.snapshot("fixture-site", "fixture-device") == JPEG
-    assert len(requests(http, "POST", SNAPSHOT)) == 1
+        assert await client.snapshot("fixture-site", "fixture-device") is None
+    assert not requests(http, "POST", SNAPSHOT)
 
 
 async def test_single_send_middleware_translates_aiohttp_retryable_errors(http, stored_token):
@@ -413,8 +396,8 @@ async def test_newer_queued_close_survives_older_open_command(stored_token):
     client._media_lock.release()
     await asyncio.gather(*commands)
 
-    assert client._closing == {key: 3}
-    assert client._close_sent == {key: 3}
+    assert client._closing == {key}
+    assert client._shutter_intent[key] == (3, True)
     assert await client.snapshot(key[0], key[1]) is None
     assert [call.args[0].payload for call in client._rest.await_args_list] == [
         {"action": "shutter_close"},
@@ -445,18 +428,16 @@ async def test_cancelled_or_failed_close_intent_remains_safe(stored_token):
     with pytest.raises(asyncio.CancelledError):
         await close
     client._media_lock.release()
-    assert client._closing[key] == 1
+    assert key in client._closing
 
-    async def failed_after_dispatch(*args, dispatched=None, **kwargs):
-        assert dispatched is not None
-        dispatched()
+    async def failed_after_dispatch(*args, **kwargs):
         raise SomfyConnectionError("fixture")
 
     client._rest = AsyncMock(side_effect=failed_after_dispatch)
     with pytest.raises(SomfyConnectionError):
         await client.set_shutter(key[0], key[1], closed=True)
-    assert client._closing[key] == 2
-    assert client._close_sent[key] == 2
+    assert key in client._closing
+    assert client._shutter_intent[key] == (2, True)
 
 
 async def test_failed_open_does_not_clear_close_intent(stored_token):
@@ -471,8 +452,7 @@ async def test_failed_open_does_not_clear_close_intent(stored_token):
     with pytest.raises(SomfyConnectionError):
         await client.set_shutter(key[0], key[1], closed=False)
 
-    assert client._closing == {key: 1}
-    assert key not in client._close_sent
+    assert client._closing == {key}
 
 
 async def test_pending_open_invalidates_older_close_confirmation(stored_token):
@@ -495,10 +475,7 @@ async def test_pending_open_invalidates_older_close_confirmation(stored_token):
         client.set_shutter(key[0], key[1], closed=False)
     )
     await asyncio.wait_for(open_started.wait(), 2)
-    client._record_shutter_state(key, ShutterState.CLOSED, {key: 1})
-
-    assert client._closing == {key: 1}
-    assert key not in client._close_sent
+    assert client._closing == {key}
 
     release_open.set()
     with pytest.raises(SomfyConnectionError):
@@ -515,7 +492,7 @@ async def test_close_cancelled_before_dispatch_remains_latched(stored_token):
     client = SomfyClient(Mock(), stored_token)
     waiting = asyncio.Event()
 
-    async def rest(token, method, path, *, dispatched=None, **kwargs):
+    async def rest(token, method, path, **kwargs):
         waiting.set()
         await asyncio.Event().wait()
 
@@ -528,8 +505,7 @@ async def test_close_cancelled_before_dispatch_remains_latched(stored_token):
     with pytest.raises(asyncio.CancelledError):
         await closing
 
-    assert client._closing == {key: 1}
-    assert key not in client._close_sent
+    assert client._closing == {key}
 
 
 async def test_stale_closed_response_cannot_clear_newer_close(stored_token):
@@ -562,8 +538,8 @@ async def test_stale_closed_response_cannot_clear_newer_close(stored_token):
     release_read.set()
     await stale_read
 
-    assert client._closing == {key: 2}
-    assert client._close_sent == {key: 2}
+    assert client._closing == {key}
+    assert client._shutter_intent[key] == (2, True)
 
 
 async def test_refresh_rechecks_token_after_auth_lock(stored_token):
@@ -576,7 +552,9 @@ async def test_refresh_rechecks_token_after_auth_lock(stored_token):
     release_login = asyncio.Event()
     exchange = AsyncMock()
 
-    async def controlled_exchange(*, username="", password="", previous=None):
+    async def controlled_exchange(
+        *, username="", password="", previous=None, validate=None
+    ):
         if previous is None:
             password_exchange_started.set()
             await release_login.wait()
@@ -599,7 +577,9 @@ async def test_refresh_rechecks_token_after_auth_lock(stored_token):
     await login
     assert client._token is fresh
     exchange.assert_awaited_once_with(
-        username="fixture-user", password="fixture-password"
+        username="fixture-user",
+        password="fixture-password",
+        validate=client._check_open,
     )
 
 
@@ -619,7 +599,10 @@ async def test_refresh_uses_replacement_token_when_it_also_needs_refresh(
 
     assert result is refreshed
     assert client._token is refreshed
-    client._transport.exchange.assert_awaited_once_with(previous=replacement)
+    client._transport.exchange.assert_awaited_once_with(
+        previous=replacement,
+        validate=client._check_open,
+    )
 
 
 async def test_rejected_command_refreshes_before_next_dispatch(stored_token):
@@ -641,7 +624,92 @@ async def test_rejected_command_refreshes_before_next_dispatch(stored_token):
         await client.set_security("fixture-site", SecurityLevel.PARTIAL)
     await client.set_security("fixture-site", SecurityLevel.PARTIAL)
 
-    client._transport.exchange.assert_awaited_once_with(previous=rejected)
+    client._transport.exchange.assert_awaited_once_with(
+        previous=rejected,
+        validate=client._check_open,
+    )
     assert [
         call.args[0] for call in client._transport.rest.await_args_list
     ] == [rejected, fresh]
+
+
+async def test_budget_wait_revalidates_token_before_command(
+    http, stored_token
+):
+    """A queued command uses the token installed while it waited for admission."""
+    budget = RequestBudget()
+    old = SomfyClient(Mock(), stored_token)._token
+    assert old is not None
+    fresh = type(old)("fixture-new-access", "fixture-new-refresh", time.time() + 3600)
+    http.put(f"{SITE}/fixture-site/security", status=204)
+    async with ClientSession() as session:
+        client = SomfyClient(session, stored_token, budget=budget)
+        await budget.lock.acquire()
+        command = asyncio.create_task(
+            client.set_security("fixture-site", SecurityLevel.PARTIAL)
+        )
+        await asyncio.sleep(0)
+        client._token = fresh
+        budget.lock.release()
+        await command
+
+    call = requests(http, "PUT", f"{SITE}/fixture-site/security")[0]
+    assert call.kwargs["headers"]["Authorization"] == "Bearer fixture-new-access"
+
+
+async def test_close_cancels_command_waiting_for_budget(http, stored_token):
+    """Unload cancels a request before it can leave the shared queue."""
+    budget = RequestBudget()
+    async with ClientSession() as session:
+        client = SomfyClient(session, stored_token, budget=budget)
+        await budget.lock.acquire()
+        command = asyncio.create_task(
+            client.set_security("fixture-site", SecurityLevel.PARTIAL)
+        )
+        await asyncio.sleep(0)
+        client.close()
+        budget.lock.release()
+        with pytest.raises(asyncio.CancelledError):
+            await command
+
+    assert not requests(http, "PUT", f"{SITE}/fixture-site/security")
+
+
+async def test_second_get_401_marks_refreshed_token_rejected(
+    http, stored_token, fresh_token
+):
+    """A failed refreshed GET cannot leave a known-bad token usable."""
+    http.get(SITE, status=401)
+    http.post(OAUTH, payload=fresh_token)
+    http.get(SITE, status=401)
+    second = {
+        "access_token": "fixture-second-access",
+        "refresh_token": "fixture-second-refresh",
+        "expires_in": 3600,
+    }
+    http.post(OAUTH, payload=second)
+    http.put(f"{SITE}/fixture-site/security", status=204)
+    async with ClientSession() as session:
+        client = SomfyClient(session, stored_token)
+        with pytest.raises(AuthenticationError):
+            await client.inventory()
+        await client.set_security("fixture-site", SecurityLevel.PARTIAL)
+
+    assert len(requests(http, "POST", OAUTH)) == 2
+    command = requests(http, "PUT", f"{SITE}/fixture-site/security")[0]
+    assert command.kwargs["headers"]["Authorization"] == "Bearer fixture-second-access"
+
+
+async def test_latest_open_only_releases_matching_camera_guard(stored_token):
+    """A successful open clears only its camera and only when still current."""
+    first = ("fixture-site", "camera-one")
+    second = ("fixture-site", "camera-two")
+    client = SomfyClient(Mock(), stored_token)
+    client._rest = AsyncMock(return_value=b"")
+
+    await client.set_shutter(*first, closed=True)
+    await client.set_shutter(*second, closed=True)
+    await client.set_shutter(*first, closed=False)
+
+    assert first not in client._closing
+    assert second in client._closing

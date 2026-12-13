@@ -245,14 +245,17 @@ def test_async_transport_consumes_complete_request_contract():
     client._transport = Mock()
     client._transport.rest = AsyncMock(return_value=b"body")
     client._check_open = Mock()
+    client._token = token
+    client._rejected_token = None
+    client._operations = set()
 
     result = asyncio.run(client._rest(request, image=True))
 
     assert result == b"body"
-    client._transport.rest.assert_awaited_once_with(
-        token,
-        "PATCH",
-        "/contract/path",
-        payload={"value": 1},
-        image=True,
-    )
+    client._transport.rest.assert_awaited_once()
+    call = client._transport.rest.await_args
+    assert call.args == (token, "PATCH", "/contract/path")
+    assert call.kwargs["payload"] == {"value": 1}
+    assert call.kwargs["image"] is True
+    assert callable(call.kwargs["validate"])
+    assert callable(call.kwargs["rejected"])

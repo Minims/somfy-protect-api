@@ -46,6 +46,10 @@ class AuthenticationError(SomfyError):
     """The account must be authenticated again."""
 
 
+class TokenChangedError(SomfyError):
+    """The request token changed while waiting for dispatch."""
+
+
 class ConnectionError(SomfyError):
     """A transient network or cloud error."""
 
@@ -311,11 +315,14 @@ class Transport:
         payload: dict[str, Any] | None = None,
         form: dict[str, str] | None = None,
         image: bool = False,
-        dispatched: Callable[[], None] | None = None,
+        validate: Callable[[], None] | None = None,
+        rejected: Callable[[Token], None] | None = None,
     ) -> tuple[int, str, bytes]:
         async with self._budget.lock:
             if (remaining := self._budget.cooldown) > 0:
                 raise RateLimitError(remaining)
+            if validate is not None:
+                validate()
             self._budget.requests += 1
             try:
                 return await self._request_locked(
@@ -325,7 +332,8 @@ class Transport:
                     payload=payload,
                     form=form,
                     image=image,
-                    dispatched=dispatched,
+                    validate=validate,
+                    rejected=rejected,
                 )
             except _ServerError:
                 raise
@@ -345,21 +353,18 @@ class Transport:
         payload: dict[str, Any] | None,
         form: dict[str, str] | None,
         image: bool,
-        dispatched: Callable[[], None] | None,
+        validate: Callable[[], None] | None,
+        rejected: Callable[[Token], None] | None,
     ) -> tuple[int, str, bytes]:
         headers = {"User-Agent": "Somfy Protect"}
         if token:
             headers["Authorization"] = f"Bearer {token.access}"
-        middlewares = (_single_send,)
-        if dispatched is not None:
-
-            async def dispatched_send(
-                request: ClientRequest, handler: ClientHandlerType
-            ) -> ClientResponse:
-                dispatched()
-                return await _single_send(request, handler)
-
-            middlewares = (dispatched_send,)
+        async def single_send(
+            request: ClientRequest, handler: ClientHandlerType
+        ) -> ClientResponse:
+            if validate is not None:
+                validate()
+            return await _single_send(request, handler)
         try:
             async with self._session.request(
                 method,
@@ -370,10 +375,23 @@ class Transport:
                 timeout=TIMEOUT,
                 allow_redirects=False,
                 raise_for_status=False,
-                middlewares=middlewares,
+                middlewares=(single_send,),
             ) as response:
                 status = response.status
                 self._budget.record(status, response.headers)
+                if (
+                    token is not None
+                    and rejected is not None
+                    and (
+                        status == 401
+                        or (
+                            status == 403
+                            and method == "GET"
+                            and url == f"{BASE_URL}{SITES_PATH}"
+                        )
+                    )
+                ):
+                    rejected(token)
                 if status >= 500:
                     raise _ServerError("Somfy service is unavailable")
                 if 300 <= status < 400:
@@ -398,6 +416,7 @@ class Transport:
         username: str = "",
         password: str = "",
         previous: Token | None = None,
+        validate: Callable[[], None] | None = None,
     ) -> Token:
         """Log in or refresh using the upstream OAuth client registration."""
         form = {
@@ -408,7 +427,9 @@ class Transport:
             form.update(grant_type="password", username=username, password=password)
         else:
             form.update(grant_type="refresh_token", refresh_token=previous.refresh)
-        status, _, body = await self._request("POST", SOMFY_PROTECT_TOKEN, form=form)
+        status, _, body = await self._request(
+            "POST", SOMFY_PROTECT_TOKEN, form=form, validate=validate
+        )
         if status in (401, 403):
             raise AuthenticationError("Somfy rejected the session")
         data = object_payload(body)
@@ -447,7 +468,8 @@ class Transport:
         *,
         payload: dict[str, Any] | None = None,
         image: bool = False,
-        dispatched: Callable[[], None] | None = None,
+        validate: Callable[[], None] | None = None,
+        rejected: Callable[[Token], None] | None = None,
     ) -> bytes:
         """Call a fixed Somfy cloud endpoint with bounded read-only retry."""
         attempts = 3 if method == "GET" else 1
@@ -459,7 +481,8 @@ class Transport:
                     token=token,
                     payload=payload,
                     image=image,
-                    dispatched=dispatched,
+                    validate=validate,
+                    rejected=rejected,
                 )
                 break
             except ConnectionError:

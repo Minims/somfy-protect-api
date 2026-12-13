@@ -19,6 +19,7 @@ from ._async_transport import (
     SomfyError,
     Token,
     Transport,
+    TokenChangedError,
     items_payload,
     object_payload,
 )
@@ -198,10 +199,10 @@ class SomfyClient:
         self._refresh_task: asyncio.Task[Token] | None = None
         self._media_lock = asyncio.Lock()
         self._media_sequence = 0
-        self._shutter_intent: dict[tuple[str, str], int] = {}
-        self._closing: dict[tuple[str, str], int] = {}
-        self._close_sent: dict[tuple[str, str], int] = {}
+        self._shutter_intent: dict[tuple[str, str], tuple[int, bool]] = {}
+        self._closing: set[tuple[str, str]] = set()
         self._rejected_token: Token | None = None
+        self._operations: set[asyncio.Task[object]] = set()
         self._closed = False
 
     def diagnostics(self) -> dict[str, int | dict[str, int]]:
@@ -210,17 +211,27 @@ class SomfyClient:
 
     async def login(self, username: str, password: str) -> dict[str, str | float]:
         """Get a refreshable session without retaining the password."""
-        self._check_open()
-        async with self._auth_lock:
+        task = asyncio.current_task()
+        assert task is not None
+        self._operations.add(task)
+        try:
             self._check_open()
-            token = await self._transport.exchange(username=username, password=password)
-            self._check_open()
-            self._token = token
-            self._rejected_token = None
-            # Verify credentials against REST as well as OAuth.
-        items_payload(await self._rest(protocol.list_sites()))
-        assert self._token is not None
-        return self._token.store()
+            async with self._auth_lock:
+                self._check_open()
+                token = await self._transport.exchange(
+                    username=username,
+                    password=password,
+                    validate=self._check_open,
+                )
+                self._check_open()
+                self._token = token
+                self._rejected_token = None
+                # Verify credentials against REST as well as OAuth.
+            items_payload(await self._rest(protocol.list_sites()))
+            assert self._token is not None
+            return self._token.store()
+        finally:
+            self._operations.discard(task)
 
     def close(self) -> None:
         """Prevent new calls and writes from requests completing after unload."""
@@ -228,6 +239,11 @@ class SomfyClient:
         self._token = None
         self._rejected_token = None
         self._save_token = None
+        current = asyncio.current_task()
+        for task in tuple(self._operations):
+            if task is not current:
+                task.cancel()
+        self._operations.clear()
         if self._refresh_task is not None:
             self._refresh_task.cancel()
             self._refresh_task = None
@@ -260,6 +276,15 @@ class SomfyClient:
         # A camera proxy or another caller can time out during a token rotation.
         return await asyncio.shield(task)
 
+    def _reject_token(self, token: Token) -> None:
+        if self._token is token:
+            self._rejected_token = token
+
+    def _validate_token(self, token: Token) -> None:
+        self._check_open()
+        if self._token is not token or self._rejected_token is token:
+            raise TokenChangedError
+
     @staticmethod
     def _consume_refresh_result(task: asyncio.Task[Token]) -> None:
         if not task.cancelled():
@@ -278,7 +303,10 @@ class SomfyClient:
                 rejected = False
             self._budget.refresh_started(rejected=rejected)
             try:
-                token = await self._transport.exchange(previous=current)
+                token = await self._transport.exchange(
+                    previous=current,
+                    validate=self._check_open,
+                )
             except AuthenticationError:
                 if self._token is current:
                     self._token = None
@@ -299,29 +327,43 @@ class SomfyClient:
         request: protocol.Request,
         *,
         image: bool = False,
-        dispatched: Callable[[], None] | None = None,
     ) -> bytes:
         method, path, payload = request
-        token = await self._authorize()
+        task = asyncio.current_task()
+        assert task is not None
+        tracked = task in self._operations
+        if not tracked:
+            self._operations.add(task)
         try:
-            kwargs = {"dispatched": dispatched} if dispatched is not None else {}
-            body = await self._transport.rest(
-                token, method, path, payload=payload, image=image, **kwargs
-            )
-        except AuthenticationError:
-            if self._token is token:
-                self._rejected_token = token
-            if method != "GET":
-                # Never repeat a command automatically after it has been sent.
-                raise CommandError(
-                    "Somfy rejected the operation. Refresh and retry manually."
-                ) from None
-            token = await self._authorize(rejected=token)
-            body = await self._transport.rest(
-                token, method, path, payload=payload, image=image, **kwargs
-            )
-        self._check_open()
-        return body
+            for attempt in range(2):
+                token = await self._authorize()
+                try:
+                    body = await self._transport.rest(
+                        token,
+                        method,
+                        path,
+                        payload=payload,
+                        image=image,
+                        validate=lambda: self._validate_token(token),
+                        rejected=lambda rejected: self._reject_token(rejected),
+                    )
+                except TokenChangedError:
+                    continue
+                except AuthenticationError:
+                    self._reject_token(token)
+                    if method != "GET":
+                        raise CommandError(
+                            "Somfy rejected the operation. Refresh and retry manually."
+                        ) from None
+                    if attempt:
+                        raise
+                    continue
+                self._check_open()
+                return body
+            raise AuthenticationError("Somfy rejected the access token")
+        finally:
+            if not tracked:
+                self._operations.discard(task)
 
     async def inventory(self) -> Inventory:
         """List sites and devices using the API's stable identifiers."""
@@ -333,16 +375,10 @@ class SomfyClient:
             if site.id != site_id:
                 raise ProtocolError("Somfy returned a different site")
             sites[site_id] = site
-            confirmations = {
-                key: sequence
-                for key, sequence in self._close_sent.items()
-                if self._closing.get(key) == sequence
-            }
             for raw in items_payload(await self._rest(protocol.list_devices(site_id))):
                 device = _device(site_id, raw)
                 key = (site_id, device.id)
                 devices[key] = device
-                self._record_shutter_state(key, device.shutter, confirmations)
         return Inventory(sites, devices)
 
     async def set_security(self, site_id: str, level: SecurityLevel) -> None:
@@ -354,41 +390,19 @@ class SomfyClient:
     ) -> int:
         self._media_sequence += 1
         sequence = self._media_sequence
+        self._shutter_intent[key] = (sequence, closed)
         if closed:
-            self._closing[key] = sequence
-        self._close_sent.pop(key, None)
-        self._shutter_intent[key] = sequence
+            self._closing.add(key)
         return sequence
 
-    def _record_shutter_command(
+    def _record_successful_shutter_command(
         self, key: tuple[str, str], sequence: int, *, closed: bool
     ) -> None:
-        if closed:
-            if (
-                self._closing.get(key) == sequence
-                and self._shutter_intent.get(key) == sequence
-            ):
-                self._close_sent[key] = sequence
-            return
-        if self._shutter_intent.get(key) == sequence:
-            self._closing.pop(key, None)
-            self._close_sent.pop(key, None)
-
-    def _record_shutter_state(
-        self,
-        key: tuple[str, str],
-        shutter: ShutterState | None,
-        confirmations: dict[tuple[str, str], int],
-    ) -> None:
-        pending = confirmations.get(key)
         if (
-            shutter is ShutterState.CLOSED
-            and pending is not None
-            and self._closing.get(key) == pending
-            and self._close_sent.get(key) == pending
+            not closed
+            and self._shutter_intent.get(key) == (sequence, closed)
         ):
-            self._closing.pop(key, None)
-            self._close_sent.pop(key, None)
+            self._closing.discard(key)
 
     async def set_shutter(self, site_id: str, device_id: str, *, closed: bool) -> None:
         """Move the physical privacy shutter once."""
@@ -398,29 +412,17 @@ class SomfyClient:
             await self._rest(
                 protocol.device_action(
                     site_id, device_id, "shutter_close" if closed else "shutter_open"
-                ),
-                dispatched=(
-                    lambda: self._record_shutter_command(
-                        key, sequence, closed=True
-                    )
                 )
-                if closed
-                else None,
             )
-            self._record_shutter_command(key, sequence, closed=closed)
+            self._record_successful_shutter_command(
+                key, sequence, closed=closed
+            )
 
     async def _camera(self, site_id: str, device_id: str) -> Device | None:
-        key = (site_id, device_id)
-        confirmations = {
-            key: sequence
-            for key, sequence in self._close_sent.items()
-            if self._closing.get(key) == sequence
-        }
         raw = object_payload(await self._rest(protocol.get_device(site_id, device_id)))
         device = _device(site_id, raw)
         if device.id != device_id or raw.get("site_id") != site_id or not device.camera:
             return None
-        self._record_shutter_state(key, device.shutter, confirmations)
         return device
 
     async def confirm_shutter(self, site_id: str, device_id: str, target: ShutterState) -> bool:
