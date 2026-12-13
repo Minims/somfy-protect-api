@@ -216,7 +216,21 @@ class SomfyClient:
 
     def event_stream(self) -> EventStream:
         """Create a socket consumer sharing this account's token rotation."""
-        return EventStream(self._authorize, self._budget)
+        return EventStream(
+            self._authorize,
+            self._budget,
+            validate=self._validate_token,
+            rejected=self._reject_token,
+            track_operation=self._track_operation,
+            untrack_operation=self._untrack_operation,
+        )
+
+    def _track_operation(self, task: asyncio.Task[object]) -> None:
+        self._check_open()
+        self._operations.add(task)
+
+    def _untrack_operation(self, task: asyncio.Task[object]) -> None:
+        self._operations.discard(task)
 
     async def login(self, username: str, password: str) -> dict[str, str | float]:
         """Get a refreshable session without retaining the password."""

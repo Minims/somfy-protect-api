@@ -3,10 +3,11 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
-from aiohttp import ClientSession, WSMsgType, web
+from aiohttp import ClientConnectionError, ClientSession, WSMsgType, web
 from yarl import URL
 from somfy_protect_api import events
 from somfy_protect_api._async_transport import (
@@ -18,6 +19,7 @@ from somfy_protect_api._async_transport import (
 from somfy_protect_api._async_transport import (
     ConnectionError as SomfyConnectionError,
 )
+from somfy_protect_api.async_client import SomfyClient
 
 pytestmark = [
     pytest.mark.asyncio,
@@ -250,3 +252,99 @@ async def test_real_listener_cancellation_closes_socket() -> None:
                 with pytest.raises(asyncio.CancelledError):
                     await listener
                 await asyncio.wait_for(server_closed.wait(), 2)
+
+
+async def test_handshake_network_failure_updates_shared_diagnostics() -> None:
+    budget = RequestBudget()
+    session = Mock()
+    session.ws_connect = Mock(side_effect=ClientConnectionError("fixture"))
+    stream = events.EventStream(AsyncMock(), budget)
+
+    with pytest.raises(ClientConnectionError):
+        await stream._connect(session, TOKEN)
+
+    assert budget.diagnostics()["requests"] == 1
+    assert budget.diagnostics()["network_failures"] == 1
+
+
+async def test_disconnect_retries_through_listener_not_aiohttp(
+    monkeypatch,
+) -> None:
+    """A failed handshake reaches listener backoff before the next send."""
+    sequence = []
+    calls = 0
+
+    async def handler(request):
+        nonlocal calls
+        calls += 1
+        sequence.append("request")
+        if calls == 1:
+            request.transport.close()
+            return web.Response()
+        socket = web.WebSocketResponse()
+        await socket.prepare(request)
+        await socket.send_str("websocket.connection.ready")
+        await socket.close()
+        return socket
+
+    sleeps = 0
+
+    async def sleep(delay):
+        nonlocal sleeps
+        sleeps += 1
+        sequence.append("sleep")
+        if sleeps == 2:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(
+        events,
+        "asyncio",
+        SimpleNamespace(
+            sleep=sleep,
+            wait_for=asyncio.wait_for,
+            TimeoutError=asyncio.TimeoutError,
+        ),
+    )
+    monkeypatch.setattr(events, "_backoff", lambda attempt, base, cap: 1)
+
+    budget = RequestBudget()
+    async with local_server(handler) as base_url:
+        with patch.object(events, "_ENDPOINT", URL(f"{base_url}/events")):
+            async with ClientSession(
+                trace_configs=[events.event_redirect_trace()]
+            ) as session:
+                stream = events.EventStream(AsyncMock(return_value=TOKEN), budget)
+                with pytest.raises(asyncio.CancelledError):
+                    await stream.run(session, Mock(), Mock())
+
+    assert sequence == ["request", "sleep", "request", "sleep"]
+    assert budget.diagnostics()["requests"] == 2
+    assert budget.diagnostics()["network_failures"] == 1
+
+
+async def test_client_close_cancels_waiting_listener() -> None:
+    session = ClientSession(
+        trace_configs=[events.event_redirect_trace()]
+    )
+    client = SomfyClient(
+        session,
+        {
+            "access_token": TOKEN.access,
+            "refresh_token": TOKEN.refresh,
+            "expires_at": TOKEN.expires_at,
+        },
+    )
+    stream = client.event_stream()
+    connecting = asyncio.Event()
+
+    async def connect(*args, **kwargs):
+        connecting.set()
+        await asyncio.Event().wait()
+
+    stream._connect = AsyncMock(side_effect=connect)
+    listener = asyncio.create_task(stream.run(session, Mock(), Mock()))
+    await asyncio.wait_for(connecting.wait(), 2)
+    client.close()
+    with pytest.raises(asyncio.CancelledError):
+        await listener
+    await session.close()

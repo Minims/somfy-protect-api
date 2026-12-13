@@ -3,8 +3,10 @@
 import asyncio
 import json
 import time
+from asyncio import current_task
 from collections import Counter, deque
 from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -28,7 +30,9 @@ from ._async_transport import (
     RateLimitError,
     RequestBudget,
     Token,
+    TokenChangedError,
     _backoff,
+    _single_send,
 )
 
 
@@ -85,9 +89,18 @@ class EventStream:
         self,
         authorize: Callable[[Token | None], Awaitable[Token]],
         budget: RequestBudget,
+        *,
+        validate: Callable[[Token], None] | None = None,
+        rejected: Callable[[Token], None] | None = None,
+        track_operation: Callable[[asyncio.Task[object]], None] | None = None,
+        untrack_operation: Callable[[asyncio.Task[object]], None] | None = None,
     ) -> None:
         self._authorize = authorize
         self._budget = budget
+        self._validate = validate
+        self._rejected = rejected
+        self._track_operation = track_operation
+        self._untrack_operation = untrack_operation
         self._seen: deque[str | int] = deque(maxlen=256)
         self._counts: Counter[str] = Counter()
 
@@ -99,6 +112,8 @@ class EventStream:
         async with self._budget.lock:
             if self._budget.cooldown > 0:
                 raise RateLimitError(self._budget.cooldown)
+            if self._validate is not None:
+                self._validate(token)
             self._budget.requests += 1
             try:
                 return await asyncio.wait_for(
@@ -113,11 +128,55 @@ class EventStream:
             except (WSServerHandshakeError, ClientResponseError) as error:
                 self._budget.record(error.status, error.headers or {})
                 if error.status in (401, 403):
+                    if self._rejected is not None:
+                        self._rejected(token)
                     raise _RejectedToken from None
                 raise ProtocolError("Somfy event handshake failed") from None
+            except (
+                SomfyConnectionError,
+                ClientError,
+                OSError,
+                asyncio.TimeoutError,
+            ):
+                self._budget.network_failures += 1
+                self._budget.checkpoint()
+                raise
             finally:
                 if self._budget.cooldown <= 0:
                     self._budget.checkpoint()
+
+    @asynccontextmanager
+    async def _single_send_session(
+        self,
+        source: ClientSession,
+        token: Token,
+    ):
+        if not isinstance(source, ClientSession):
+            yield source
+            return
+
+        async def single_handshake(request, handler):
+            if self._validate is not None:
+                self._validate(token)
+            return await _single_send(request, handler)
+
+        connector = source.connector
+        if connector is None:
+            raise ProtocolError("Somfy event session is closed")
+        async with ClientSession(
+            connector=connector,
+            connector_owner=False,
+            cookie_jar=source.cookie_jar,
+            headers=source.headers,
+            skip_auto_headers=source.skip_auto_headers,
+            auth=source.auth,
+            trust_env=source.trust_env,
+            raise_for_status=source.raise_for_status,
+            timeout=source.timeout,
+            trace_configs=source.trace_configs,
+            middlewares=(single_handshake,),
+        ) as prepared:
+            yield prepared
 
     async def _consume(
         self,
@@ -187,45 +246,58 @@ class EventStream:
         failures = 0
         rejected: Token | None = None
         allow_rejection_refresh = True
-        while True:
-            opened_at: float | None = None
-            token: Token | None = None
+        task = current_task()
+        assert task is not None
+        if self._track_operation is not None:
+            self._track_operation(task)
+        try:
+            while True:
+                opened_at: float | None = None
+                token: Token | None = None
 
-            try:
-                if self._budget.cooldown > 0:
-                    raise RateLimitError(self._budget.cooldown)
-                token = await self._authorize(rejected)
-                rejected = None
-                async with await self._connect(session, token) as socket:
-                    opened_at = time.monotonic()
-                    self._counts["connections"] += 1
-                    await self._consume(socket, ready, handle)
-            except AuthenticationError:
-                # Let the regular REST coordinator handle account reauthentication.
-                return
-            except _RejectedToken:
-                self._counts["token_rejections"] += 1
+                try:
+                    if self._budget.cooldown > 0:
+                        raise RateLimitError(self._budget.cooldown)
+                    token = await self._authorize(rejected)
+                    rejected = None
+                    async with self._single_send_session(session, token) as prepared:
+                        async with await self._connect(prepared, token) as socket:
+                            opened_at = time.monotonic()
+                            self._counts["connections"] += 1
+                            await self._consume(socket, ready, handle)
+                except AuthenticationError:
+                    # Let the regular REST coordinator handle account reauthentication.
+                    return
+                except TokenChangedError:
+                    continue
+                except _RejectedToken:
+                    self._counts["token_rejections"] += 1
+                    if self._rejected is not None and token is not None:
+                        self._rejected(token)
+                    if opened_at is not None and time.monotonic() - opened_at >= 30:
+                        allow_rejection_refresh = True
+                    if allow_rejection_refresh:
+                        rejected = token
+                        allow_rejection_refresh = False
+                except RateLimitError:
+                    self._counts["cooldown_waits"] += 1
+                except (
+                    SomfyConnectionError,
+                    ClientError,
+                    OSError,
+                    asyncio.TimeoutError,
+                    ProtocolError,
+                ):
+                    self._counts["connection_errors"] += 1
                 if opened_at is not None and time.monotonic() - opened_at >= 30:
-                    allow_rejection_refresh = True
-                if allow_rejection_refresh:
-                    rejected = token
-                    allow_rejection_refresh = False
-            except RateLimitError:
-                self._counts["cooldown_waits"] += 1
-            except (
-                SomfyConnectionError,
-                ClientError,
-                OSError,
-                asyncio.TimeoutError,
-                ProtocolError,
-            ):
-                self._counts["connection_errors"] += 1
-            if opened_at is not None and time.monotonic() - opened_at >= 30:
-                failures = 0
-                if rejected is None:
-                    allow_rejection_refresh = True
-            await asyncio.sleep(max(self._budget.cooldown, _backoff(failures, 2, 120)))
-            failures = min(failures + 1, 8)
+                    failures = 0
+                    if rejected is None:
+                        allow_rejection_refresh = True
+                await asyncio.sleep(max(self._budget.cooldown, _backoff(failures, 2, 120)))
+                failures = min(failures + 1, 8)
+        finally:
+            if self._untrack_operation is not None:
+                self._untrack_operation(task)
 
 
 class _RejectedToken(Exception):
