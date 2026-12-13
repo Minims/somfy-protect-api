@@ -19,7 +19,10 @@ from somfy_protect_api._async_transport import (
     ConnectionError as SomfyConnectionError,
 )
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [
+    pytest.mark.asyncio,
+    pytest.mark.allow_hosts(["127.0.0.1"]),
+]
 
 TOKEN = Token("fixture-access", "fixture-refresh", 4_000_000_000)
 
@@ -86,7 +89,8 @@ async def test_real_handshake_consumes_acknowledges_and_filters() -> None:
                 raise_for_status=True,
                 trace_configs=[events.event_redirect_trace()],
             ) as session:
-                stream = events.EventStream(AsyncMock(return_value=TOKEN), RequestBudget())
+                budget = RequestBudget()
+                stream = events.EventStream(AsyncMock(return_value=TOKEN), budget)
                 async with await stream._connect(session, TOKEN) as socket:
                     await stream._consume(socket, ready, handle)
 
@@ -99,6 +103,7 @@ async def test_real_handshake_consumes_acknowledges_and_filters() -> None:
     assert handle.call_args_list == [
         call(events.Event("alarm.trespass", "fixture-site", None, True))
     ]
+    assert budget.diagnostics()["requests"] == 1
 
 
 @pytest.mark.parametrize("status", [401, 403])
@@ -120,6 +125,8 @@ async def test_real_handshake_preserves_token_rejection_with_raise_for_status(
                     await stream._connect(session, TOKEN)
 
     assert calls == 1
+    assert stream.diagnostics() == {}
+    assert stream._budget.diagnostics()["requests"] == 1
 
 
 @pytest.mark.parametrize("status", [429, 503])
@@ -143,6 +150,7 @@ async def test_real_handshake_shares_rate_limit_cooldown(status) -> None:
 
     assert calls == 1
     assert budget.diagnostics()["status_codes"] == {str(status): 1}
+    assert budget.diagnostics()["requests"] == 1
 
 
 async def test_redirect_is_rejected_before_token_reaches_target() -> None:

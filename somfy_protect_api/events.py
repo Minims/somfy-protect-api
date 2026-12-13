@@ -7,10 +7,10 @@ from collections import Counter, deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any
 
 from aiohttp import (
     ClientError,
+    ClientResponseError,
     ClientSession,
     ClientWebSocketResponse,
     ClientWSTimeout,
@@ -30,20 +30,6 @@ from ._async_transport import (
     Token,
     _backoff,
 )
-
-
-class _WebSocketSession:
-    """Delegate to an owned session without its default HTTP status policy."""
-
-    def __init__(self, session: ClientSession) -> None:
-        self._session = session
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._session, name)
-
-    def request(self, *args: Any, **kwargs: Any) -> Any:
-        kwargs["raise_for_status"] = False
-        return self._session.request(*args, **kwargs)
 
 
 _ENDPOINT = URL("wss://websocket.myfox.io/events/websocket")
@@ -113,10 +99,10 @@ class EventStream:
         async with self._budget.lock:
             if self._budget.cooldown > 0:
                 raise RateLimitError(self._budget.cooldown)
+            self._budget.requests += 1
             try:
                 return await asyncio.wait_for(
-                    ClientSession._ws_connect(
-                        _WebSocketSession(session),
+                    session.ws_connect(
                         _ENDPOINT.with_query(token=token.access),
                         heartbeat=15,
                         max_msg_size=262_144,
@@ -124,11 +110,14 @@ class EventStream:
                     ),
                     timeout=10,
                 )
-            except WSServerHandshakeError as error:
+            except (WSServerHandshakeError, ClientResponseError) as error:
                 self._budget.record(error.status, error.headers or {})
                 if error.status in (401, 403):
                     raise _RejectedToken from None
                 raise ProtocolError("Somfy event handshake failed") from None
+            finally:
+                if self._budget.cooldown <= 0:
+                    self._budget.checkpoint()
 
     async def _consume(
         self,
