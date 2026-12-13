@@ -1,0 +1,325 @@
+"""Somfy HTTP, OAuth, and privacy behavior."""
+
+import asyncio
+import time
+from unittest.mock import AsyncMock, Mock, patch
+
+import aiohttp
+import pytest
+from aiohttp import ClientSession
+from somfy_protect_api._async_transport import (
+    AuthenticationError,
+    CommandError,
+    ProtocolError,
+    RateLimitError,
+    SomfyError,
+    Transport,
+)
+from somfy_protect_api._async_transport import (
+    ConnectionError as SomfyConnectionError,
+)
+from somfy_protect_api.async_client import SecurityLevel, ShutterState, SomfyClient
+
+from .async_fixtures import (
+    DEVICE,
+    DEVICE_PAYLOAD,
+    OAUTH,
+    REFRESH_SNAPSHOT,
+    SITE,
+    SITE_PAYLOAD,
+    SNAPSHOT,
+    mock_inventory,
+    mock_shutter,
+    requests,
+)
+
+pytestmark = pytest.mark.asyncio
+
+JPEG = b"\xff\xd8fixture-image\xff\xd9"
+
+
+async def test_inventory(http, stored_token):
+    """Read site detail and expose only well-typed device fields."""
+    mock_inventory(http)
+    async with ClientSession() as session:
+        inventory = await SomfyClient(session, stored_token).inventory()
+
+    assert tuple(inventory.sites) == ("fixture-site",)
+    assert inventory.sites["fixture-site"].level is SecurityLevel.PARTIAL
+    device = inventory.devices["fixture-site", "fixture-device"]
+    assert device.camera and device.has_shutter
+    assert device.shutter is ShutterState.OPEN
+    assert device.online is True
+    assert device.battery_low is True
+    assert device.metrics == {"battery_level": 71, "wifi_level": -58}
+    assert [str(url) for method, url in http.requests if method == "GET"] == [
+        SITE,
+        f"{SITE}/fixture-site",
+        f"{SITE}/fixture-site/device",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("online_at", "offline_at", "expected"),
+    [
+        ("2026-01-02T09:30:00Z", "2026-01-02T10:00:00+01:00", True),
+        ("2026-01-01T10:30:00Z", "2026-01-02T10:00:00Z", False),
+        ("2026-01-02T10:00:00Z", "2026-01-02T10:00:00Z", None),
+        ("2026-01-02T10:00:00", "2026-01-01T10:00:00Z", None),
+    ],
+)
+async def test_connectivity_timestamps(http, stored_token, online_at, offline_at, expected):
+    """Compare only complete, unambiguous cloud transition timestamps."""
+    site_url = f"{SITE}/{SITE_PAYLOAD['site_id']}"
+    status = {
+        "last_online_at": online_at,
+        "last_offline_at": offline_at,
+    }
+    http.get(SITE, payload={"items": [SITE_PAYLOAD]})
+    http.get(site_url, payload=SITE_PAYLOAD)
+    http.get(f"{site_url}/device", payload={"items": [{**DEVICE_PAYLOAD, "status": status}]})
+    async with ClientSession() as session:
+        inventory = await SomfyClient(session, stored_token).inventory()
+    assert inventory.devices["fixture-site", "fixture-device"].online is expected
+
+
+async def test_simultaneous_rejections_refresh_once(http, stored_token, fresh_token):
+    """Two reads rejected with the same old access token share one refresh."""
+    both_rejected = asyncio.Event()
+    exchange_saves = Mock()
+    rest = Transport.rest
+    rejections = 0
+
+    async def synchronize_rejections(self, token, *args, **kwargs):
+        nonlocal rejections
+        try:
+            return await rest(self, token, *args, **kwargs)
+        except AuthenticationError:
+            rejections += 1
+            if rejections == 2:
+                both_rejected.set()
+            await both_rejected.wait()
+            raise
+
+    http.get(SITE, status=401, repeat=2)
+    http.post(OAUTH, payload=fresh_token)
+    http.get(SITE, payload={"items": []}, repeat=2)
+    async with ClientSession() as session:
+        client = SomfyClient(session, stored_token, exchange_saves)
+        with patch.object(Transport, "rest", synchronize_rejections):
+            first, second = await asyncio.wait_for(
+                asyncio.gather(client.inventory(), client.inventory()), 2
+            )
+
+    assert first == second
+    assert len(requests(http, "POST", OAUTH)) == 1
+    form = requests(http, "POST", OAUTH)[0].kwargs["data"]
+    assert form["grant_type"] == "refresh_token"
+    assert form["refresh_token"] == stored_token["refresh_token"]
+    assert "password" not in form
+    assert [call.kwargs["headers"]["Authorization"] for call in requests(http, "GET", SITE)] == [
+        "Bearer fixture-access",
+        "Bearer fixture-access",
+        "Bearer fixture-rotated-access",
+        "Bearer fixture-rotated-access",
+    ]
+    exchange_saves.assert_called_once()
+    saved = exchange_saves.call_args.args[0]
+    assert set(saved) == {"access_token", "refresh_token", "expires_at"}
+    assert saved["refresh_token"] == fresh_token["refresh_token"]
+
+
+async def test_invalid_refresh_does_not_fall_back_to_password(http, stored_token):
+    """Only explicit sign-in can send a password grant."""
+    stored_token["expires_at"] = time.time() - 1
+    http.post(OAUTH, status=400, payload={"error": "invalid_grant"})
+    save_token = Mock()
+    async with ClientSession() as session:
+        client = SomfyClient(session, stored_token, save_token)
+        with pytest.raises(AuthenticationError):
+            await client.inventory()
+        with pytest.raises(AuthenticationError):
+            await client.inventory()
+
+    calls = requests(http, "POST", OAUTH)
+    assert len(calls) == 1
+    assert calls[0].kwargs["data"]["grant_type"] == "refresh_token"
+    assert "password" not in calls[0].kwargs["data"]
+    assert not requests(http, "GET", SITE)
+    save_token.assert_not_called()
+
+
+async def test_close_rejects_late_token_write(http, stored_token, fresh_token):
+    """An OAuth request already in flight cannot write tokens after unloading."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+    save_token = Mock()
+    exchange = Transport.exchange
+
+    async def synchronize_exchange(self, *args, **kwargs):
+        started.set()
+        await release.wait()
+        return await exchange(self, *args, **kwargs)
+
+    http.post(OAUTH, payload=fresh_token)
+    stored_token["expires_at"] = time.time() - 1
+    async with ClientSession() as session:
+        client = SomfyClient(session, stored_token, save_token)
+        with patch.object(Transport, "exchange", synchronize_exchange):
+            task = asyncio.create_task(client.inventory())
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                client.close()
+            finally:
+                release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        with pytest.raises(SomfyError, match="unloaded"):
+            await client.inventory()
+        assert not session.closed
+    save_token.assert_not_called()
+    assert not requests(http, "GET", SITE)
+
+
+async def test_http_429_suppresses_subsequent_io(http, stored_token):
+    """Honor provider backoff without further HTTP requests."""
+    http.get(SITE, status=429, headers={"Retry-After": "45"})
+    async with ClientSession() as session:
+        client = SomfyClient(session, stored_token)
+        with pytest.raises(RateLimitError) as first:
+            await client.inventory()
+        with pytest.raises(RateLimitError) as subsequent:
+            await client.inventory()
+
+    assert first.value.retry_after == pytest.approx(45, abs=1)
+    assert 0 < subsequent.value.retry_after <= 45
+    assert len(requests(http, "GET", SITE)) == 1
+
+
+async def test_get_retries_one_connection_error(http, stored_token):
+    """Retry reads once on transient network failures."""
+    http.get(SITE, exception=aiohttp.ClientConnectionError("fixture-connection-error"))
+    http.get(SITE, payload={"items": []})
+    async with ClientSession() as session:
+        assert not (await SomfyClient(session, stored_token).inventory()).sites
+    assert len(requests(http, "GET", SITE)) == 2
+
+
+@pytest.mark.parametrize(
+    ("response", "error"),
+    [
+        ({"status": 401}, CommandError),
+        ({"status": 503}, SomfyConnectionError),
+        (
+            {"exception": aiohttp.ClientConnectionError("fixture-connection-error")},
+            SomfyConnectionError,
+        ),
+    ],
+)
+async def test_commands_are_never_retried(http, stored_token, response, error):
+    """Even ambiguous errors must never repeat an alarm or shutter command."""
+    alarm_url = f"{SITE}/fixture-site/security"
+    shutter_url = f"{DEVICE}/action"
+    http.put(alarm_url, **response)
+    http.post(shutter_url, **response)
+    async with ClientSession() as session:
+        client = SomfyClient(session, stored_token)
+        with pytest.raises(error):
+            await client.set_security("fixture-site", SecurityLevel.PARTIAL)
+        with pytest.raises(error):
+            await client.set_shutter("fixture-site", "fixture-device", closed=True)
+
+    alarm = requests(http, "PUT", alarm_url)
+    shutter = requests(http, "POST", shutter_url)
+    assert len(alarm) == len(shutter) == 1
+    assert alarm[0].kwargs["json"] == {"status": "partial"}
+    assert shutter[0].kwargs["json"] == {"action": "shutter_close"}
+    assert not requests(http, "POST", OAUTH)
+
+
+@pytest.mark.parametrize(("shutter", "lost"), [("closed", False), (None, False), ("opened", True)])
+async def test_snapshot_and_capture_require_confirmed_open_shutter(
+    http, stored_token, shutter, lost
+):
+    """Both snapshot reads and captures stop before accessing the image API."""
+    mock_shutter(http, shutter, lost=lost)
+    mock_shutter(http, shutter, lost=lost)
+    async with ClientSession() as session:
+        client = SomfyClient(session, stored_token)
+        assert await client.snapshot("fixture-site", "fixture-device") is None
+        assert not await client.refresh_snapshot("fixture-site", "fixture-device")
+    assert not requests(http, "POST", SNAPSHOT)
+    assert not requests(http, "POST", REFRESH_SNAPSHOT)
+
+
+async def test_snapshots_are_not_reused_after_closing(http, stored_token):
+    """A previously shown JPEG must not survive the next closed-shutter check."""
+    mock_shutter(http, "opened")
+    http.post(SNAPSHOT, body=JPEG, content_type="image/jpeg")
+    mock_shutter(http, "opened")
+    mock_shutter(http, "closed")
+    async with ClientSession() as session:
+        client = SomfyClient(session, stored_token)
+        assert await client.snapshot("fixture-site", "fixture-device") == JPEG
+        assert await client.snapshot("fixture-site", "fixture-device") is None
+    assert len(requests(http, "POST", SNAPSHOT)) == 1
+
+
+async def test_snapshot_is_discarded_if_shutter_closes_during_request(http, stored_token):
+    """Check fresh device state immediately before returning a received JPEG."""
+    mock_shutter(http, "opened")
+    http.post(SNAPSHOT, body=JPEG, content_type="image/jpeg")
+    mock_shutter(http, "closed")
+    async with ClientSession() as session:
+        client = SomfyClient(session, stored_token)
+        assert await client.snapshot("fixture-site", "fixture-device") is None
+
+
+async def test_invalid_jpeg_cannot_be_returned(http, stored_token):
+    """Do not return non-JPEG data received from the snapshot endpoint."""
+    mock_shutter(http, "opened")
+    http.post(SNAPSHOT, body=b"fixture-invalid-image", content_type="image/jpeg")
+    async with ClientSession() as session:
+        client = SomfyClient(session, stored_token)
+        with pytest.raises(ProtocolError, match="Invalid Somfy JPEG"):
+            await client.snapshot("fixture-site", "fixture-device")
+
+
+@pytest.mark.parametrize(
+    "response", [{"status": 204}, {"exception": aiohttp.ServerDisconnectedError()}]
+)
+async def test_pending_close_blocks_stale_open_state(http, stored_token, response):
+    """Treat stale open reports after a close request as unsafe until closed is observed."""
+    http.post(f"{DEVICE}/action", **response)
+    for shutter in ("opened", "closed", "opened", "opened"):
+        mock_shutter(http, shutter)
+    http.post(SNAPSHOT, body=JPEG, content_type="image/jpeg")
+    async with ClientSession() as session:
+        client = SomfyClient(session, stored_token)
+        if "exception" in response:
+            with pytest.raises(SomfyConnectionError):
+                await client.set_shutter("fixture-site", "fixture-device", closed=True)
+        else:
+            await client.set_shutter("fixture-site", "fixture-device", closed=True)
+        assert await client.snapshot("fixture-site", "fixture-device") is None
+        assert await client.snapshot("fixture-site", "fixture-device") is None
+        assert not requests(http, "POST", SNAPSHOT)
+        assert await client.snapshot("fixture-site", "fixture-device") == JPEG
+    assert len(requests(http, "POST", SNAPSHOT)) == 1
+
+
+async def test_single_send_middleware_translates_aiohttp_retryable_errors(http, stored_token):
+    """An aiohttp retryable connection error cannot replay the PUT via middleware."""
+    alarm_url = f"{SITE}/fixture-site/security"
+    http.put(alarm_url, status=204)
+    async with ClientSession() as session:
+        client = SomfyClient(session, stored_token)
+        await client.set_security("fixture-site", SecurityLevel.PARTIAL)
+
+    call = requests(http, "PUT", alarm_url)[0]
+    (middleware,) = call.kwargs["middlewares"]
+    request = Mock()
+    handler = AsyncMock(side_effect=aiohttp.ServerDisconnectedError())
+    with pytest.raises(SomfyConnectionError):
+        await middleware(request, handler)
+    handler.assert_awaited_once_with(request)
