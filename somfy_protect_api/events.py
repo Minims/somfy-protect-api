@@ -7,6 +7,7 @@ from collections import Counter, deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
+from typing import Any
 
 from aiohttp import (
     ClientError,
@@ -22,12 +23,28 @@ from yarl import URL
 
 from ._async_transport import (
     AuthenticationError,
+    ConnectionError as SomfyConnectionError,
     ProtocolError,
     RateLimitError,
     RequestBudget,
     Token,
     _backoff,
 )
+
+
+class _WebSocketSession:
+    """Delegate to an owned session without its default HTTP status policy."""
+
+    def __init__(self, session: ClientSession) -> None:
+        self._session = session
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._session, name)
+
+    def request(self, *args: Any, **kwargs: Any) -> Any:
+        kwargs["raise_for_status"] = False
+        return self._session.request(*args, **kwargs)
+
 
 _ENDPOINT = URL("wss://websocket.myfox.io/events/websocket")
 _READY = "websocket.connection.ready"
@@ -98,7 +115,8 @@ class EventStream:
                 raise RateLimitError(self._budget.cooldown)
             try:
                 return await asyncio.wait_for(
-                    session.ws_connect(
+                    ClientSession._ws_connect(
+                        _WebSocketSession(session),
                         _ENDPOINT.with_query(token=token.access),
                         heartbeat=15,
                         max_msg_size=262_144,
@@ -107,7 +125,7 @@ class EventStream:
                     timeout=10,
                 )
             except WSServerHandshakeError as error:
-                self._budget.limit_from_response(error.status, error.headers or {})
+                self._budget.record(error.status, error.headers or {})
                 if error.status in (401, 403):
                     raise _RejectedToken from None
                 raise ProtocolError("Somfy event handshake failed") from None
@@ -205,7 +223,13 @@ class EventStream:
                     allow_rejection_refresh = False
             except RateLimitError:
                 self._counts["cooldown_waits"] += 1
-            except (ClientError, OSError, asyncio.TimeoutError, ProtocolError):
+            except (
+                SomfyConnectionError,
+                ClientError,
+                OSError,
+                asyncio.TimeoutError,
+                ProtocolError,
+            ):
                 self._counts["connection_errors"] += 1
             if opened_at is not None and time.monotonic() - opened_at >= 30:
                 failures = 0

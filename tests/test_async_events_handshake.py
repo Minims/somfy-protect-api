@@ -1,0 +1,244 @@
+"""Offline aiohttp WebSocket handshake tests for Somfy events."""
+
+import asyncio
+import json
+from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock, Mock, call, patch
+
+import pytest
+from aiohttp import ClientSession, WSMsgType, web
+from yarl import URL
+from somfy_protect_api import events
+from somfy_protect_api._async_transport import (
+    ProtocolError,
+    RateLimitError,
+    RequestBudget,
+    Token,
+)
+from somfy_protect_api._async_transport import (
+    ConnectionError as SomfyConnectionError,
+)
+
+pytestmark = pytest.mark.asyncio
+
+TOKEN = Token("fixture-access", "fixture-refresh", 4_000_000_000)
+
+
+@asynccontextmanager
+async def local_server(handler):
+    """Run a loopback-only aiohttp server."""
+    app = web.Application()
+    app.router.add_route("*", "/{path:.*}", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    assert site._server is not None
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        await runner.cleanup()
+
+
+async def test_real_handshake_consumes_acknowledges_and_filters() -> None:
+    acks = []
+    ready = Mock()
+    handle = Mock()
+
+    async def handler(request):
+        socket = web.WebSocketResponse()
+        await socket.prepare(request)
+        await socket.send_str("websocket.connection.ready")
+        await socket.send_json(
+            {
+                "key": "alarm.trespass",
+                "message_id": "message-1",
+                "site_id": "fixture-site",
+                "device_type": "pir",
+            }
+        )
+        await socket.send_json(
+            {
+                "key": "alarm.trespass",
+                "message_id": "message-1",
+                "site_id": "fixture-site",
+                "device_type": "pir",
+            }
+        )
+        await socket.send_json(
+            {
+                "key": "unapproved",
+                "message_id": "message-2",
+                "snapshot_url": "sensitive",
+            }
+        )
+        for _ in range(3):
+            message = await socket.receive()
+            assert message.type is WSMsgType.TEXT
+            acks.append(json.loads(message.data))
+        await socket.close()
+        return socket
+
+    async with local_server(handler) as base_url:
+        with patch.object(events, "_ENDPOINT", URL(f"{base_url}/events")):
+            async with ClientSession(
+                raise_for_status=True,
+                trace_configs=[events.event_redirect_trace()],
+            ) as session:
+                stream = events.EventStream(AsyncMock(return_value=TOKEN), RequestBudget())
+                async with await stream._connect(session, TOKEN) as socket:
+                    await stream._consume(socket, ready, handle)
+
+    ready.assert_called_once()
+    assert [ack["message_id"] for ack in acks] == [
+        "message-1",
+        "message-1",
+        "message-2",
+    ]
+    assert handle.call_args_list == [
+        call(events.Event("alarm.trespass", "fixture-site", None, True))
+    ]
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_real_handshake_preserves_token_rejection_with_raise_for_status(
+    status,
+) -> None:
+    calls = 0
+
+    async def handler(request):
+        nonlocal calls
+        calls += 1
+        return web.Response(status=status)
+
+    async with local_server(handler) as base_url:
+        with patch.object(events, "_ENDPOINT", URL(f"{base_url}/events")):
+            async with ClientSession(raise_for_status=True) as session:
+                stream = events.EventStream(AsyncMock(), RequestBudget())
+                with pytest.raises(events._RejectedToken):
+                    await stream._connect(session, TOKEN)
+
+    assert calls == 1
+
+
+@pytest.mark.parametrize("status", [429, 503])
+async def test_real_handshake_shares_rate_limit_cooldown(status) -> None:
+    calls = 0
+
+    async def handler(request):
+        nonlocal calls
+        calls += 1
+        return web.Response(status=status, headers={"Retry-After": "30"})
+
+    budget = RequestBudget()
+    async with local_server(handler) as base_url:
+        with patch.object(events, "_ENDPOINT", URL(f"{base_url}/events")):
+            async with ClientSession(raise_for_status=True) as session:
+                stream = events.EventStream(AsyncMock(), budget)
+                with pytest.raises(RateLimitError):
+                    await stream._connect(session, TOKEN)
+                with pytest.raises(RateLimitError):
+                    await stream._connect(session, TOKEN)
+
+    assert calls == 1
+    assert budget.diagnostics()["status_codes"] == {str(status): 1}
+
+
+async def test_redirect_is_rejected_before_token_reaches_target() -> None:
+    redirected = 0
+
+    async def target_handler(request):
+        nonlocal redirected
+        redirected += 1
+        return web.Response(status=401)
+
+    async with (
+        local_server(target_handler) as target_url,
+    ):
+        async def redirect_handler(request):
+            return web.Response(
+                status=307,
+                headers={"Location": f"{target_url}/events"},
+            )
+
+        async with local_server(redirect_handler) as base_url:
+            with patch.object(events, "_ENDPOINT", URL(f"{base_url}/events")):
+                async with ClientSession(
+                    raise_for_status=True,
+                    trace_configs=[events.event_redirect_trace()],
+                ) as session:
+                    stream = events.EventStream(AsyncMock(), RequestBudget())
+                    with pytest.raises(ProtocolError, match="redirect"):
+                        await stream._connect(session, TOKEN)
+
+    assert redirected == 0
+
+
+async def test_listener_reconnects_after_oauth_network_error(monkeypatch) -> None:
+    authorize = AsyncMock(
+        side_effect=[
+            SomfyConnectionError("fixture network error"),
+            TOKEN,
+            asyncio.CancelledError,
+        ]
+    )
+    stream = events.EventStream(authorize, RequestBudget())
+    socket = AsyncMock()
+    socket.__aenter__.return_value = socket
+    socket.__aiter__.return_value = iter(())
+    connect = AsyncMock(return_value=socket)
+    monkeypatch.setattr(stream, "_connect", connect)
+    sleep = AsyncMock()
+    monkeypatch.setattr(
+        events,
+        "asyncio",
+        type("AsyncioFixture", (), {
+            "sleep": sleep,
+            "TimeoutError": asyncio.TimeoutError,
+        }),
+    )
+    monkeypatch.setattr(events, "_backoff", lambda attempt, base, cap: 2**attempt)
+
+    with pytest.raises(asyncio.CancelledError):
+        await stream.run(
+            Mock(trace_configs=[events.event_redirect_trace()]),
+            Mock(),
+            Mock(),
+        )
+
+    assert authorize.await_count == 3
+    connect.assert_awaited_once()
+    assert stream.diagnostics()["connection_errors"] == 1
+    assert [item.args[0] for item in sleep.await_args_list] == [1, 2]
+
+
+async def test_real_listener_cancellation_closes_socket() -> None:
+    server_closed = asyncio.Event()
+    listener_ready = asyncio.Event()
+
+    async def handler(request):
+        socket = web.WebSocketResponse()
+        await socket.prepare(request)
+        await socket.send_str("websocket.connection.ready")
+        try:
+            async for _ in socket:
+                pass
+        finally:
+            server_closed.set()
+        return socket
+
+    async with local_server(handler) as base_url:
+        with patch.object(events, "_ENDPOINT", URL(f"{base_url}/events")):
+            async with ClientSession(
+                trace_configs=[events.event_redirect_trace()]
+            ) as session:
+                stream = events.EventStream(AsyncMock(return_value=TOKEN), RequestBudget())
+                listener = asyncio.create_task(
+                    stream.run(session, listener_ready.set, Mock())
+                )
+                await asyncio.wait_for(listener_ready.wait(), 2)
+                listener.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await listener
+                await asyncio.wait_for(server_closed.wait(), 2)
