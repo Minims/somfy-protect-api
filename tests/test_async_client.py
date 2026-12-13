@@ -438,6 +438,22 @@ async def test_cancelled_or_failed_close_intent_remains_safe(stored_token):
     assert client._close_sent[key] == 2
 
 
+async def test_failed_open_does_not_clear_close_intent(stored_token):
+    """An ambiguous failed open cannot make a pending close look open."""
+    key = ("fixture-site", "fixture-device")
+    client = SomfyClient(Mock(), stored_token)
+    client._rest = AsyncMock(
+        side_effect=[b"", SomfyConnectionError("fixture network error")]
+    )
+
+    await client.set_shutter(key[0], key[1], closed=True)
+    with pytest.raises(SomfyConnectionError):
+        await client.set_shutter(key[0], key[1], closed=False)
+
+    assert client._closing == {key: 1}
+    assert client._close_sent == {key: 1}
+
+
 async def test_stale_closed_response_cannot_clear_newer_close(stored_token):
     """A response fetched for an older close cannot confirm a newer request."""
     key = ("fixture-site", "fixture-device")

@@ -378,7 +378,8 @@ class SomfyClient:
                     )
                 )
             except (ConnectionError, asyncio.CancelledError):
-                self._record_shutter_command(key, sequence, closed=closed)
+                if closed:
+                    self._record_shutter_command(key, sequence, closed=True)
                 raise
             self._record_shutter_command(key, sequence, closed=closed)
 
