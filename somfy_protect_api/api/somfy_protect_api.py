@@ -16,6 +16,8 @@ from somfy_protect_api.api.devices.category import Category
 from somfy_protect_api.api.model import AvailableStatus, Device, Site, User
 from somfy_protect_api.sso import REQUEST_TIMEOUT, SomfyProtectSso
 
+from somfy_protect_api import protocol
+
 LOGGER = logging.getLogger(__name__)
 SIREN_TEST_SOUNDS = [
     "smokeExtended",
@@ -28,7 +30,7 @@ SIREN_TEST_SOUNDS = [
 TEST_SIREN_ACTIONS = [f"test_{sound}" for sound in SIREN_TEST_SOUNDS]
 
 
-BASE_URL = "https://api.myfox.io"
+BASE_URL = protocol.BASE_URL
 VIDEO_URL = "https://video.myfox.io"
 # video.myfox.io still chains to DigiCert Global Root CA, which certifi no longer ships.
 VIDEO_EXTRA_CA = os.path.join(
@@ -199,7 +201,7 @@ class SomfyProtectApi:
         Returns:
             List[Site]: Sites returned by the API.
         """
-        response = self.get("/v3/site")
+        response = self.get(protocol.list_sites().path)
         response.raise_for_status()
         return [Site(**s) for s in response.json().get("items")]
 
@@ -213,7 +215,7 @@ class SomfyProtectApi:
         Returns:
             Site: Site returned by the API.
         """
-        response = self.get(f"/v3/site/{site_id}")
+        response = self.get(protocol.get_site(site_id).path)
         response.raise_for_status()
         return Site(**response.json())
 
@@ -260,8 +262,8 @@ class SomfyProtectApi:
         else:
             raise ValueError(f"Unknown security level type {type(security_level)}")
 
-        payload = {"status": status}
-        response = self.put(f"/v3/site/{site_id}/security", payload=payload)
+        request = protocol.set_security(site_id, status)
+        response = self.put(request.path, payload=request.payload)
         response.raise_for_status()
         return response.json()
 
@@ -316,16 +318,8 @@ class SomfyProtectApi:
         if action not in ACTION_LIST:
             raise ValueError(f"Unknown action {action}")
 
-        if video_backend:
-            response = self.post(
-                f"/v3/site/{site_id}/device/{device_id}/action",
-                payload={"action": action, "video_backend": video_backend},
-            )
-        else:
-            response = self.post(
-                f"/v3/site/{site_id}/device/{device_id}/action",
-                payload={"action": action},
-            )
+        request = protocol.device_action(site_id, device_id, action, video_backend)
+        response = self.post(request.path, payload=request.payload)
         response.raise_for_status()
         return response.json()
 
@@ -367,10 +361,8 @@ class SomfyProtectApi:
         Returns:
             Optional[Response]: Snapshot response when available.
         """
-        response = self.post(
-            f"/video/site/{site_id}/device/{device_id}/snapshot",
-            payload={"refresh": 10},
-        )
+        request = protocol.snapshot(site_id, device_id)
+        response = self.post(request.path, payload=request.payload)
         response.raise_for_status()
         if response.status_code == 200:
             return response
@@ -386,10 +378,8 @@ class SomfyProtectApi:
         Returns:
             Dict[str, Any]: API response payload.
         """
-        response = self.post(
-            f"/video/site/{site_id}/device/{device_id}/refresh-snapshot",
-            payload={},
-        )
+        request = protocol.snapshot(site_id, device_id, refresh=True)
+        response = self.post(request.path, payload=request.payload)
         response.raise_for_status()
         return response.json()
 
@@ -406,7 +396,7 @@ class SomfyProtectApi:
             List[Device]: Devices returned by the API.
         """
         devices = []  # type: List[Device]
-        response = self.get(f"/v3/site/{site_id}/device")
+        response = self.get(protocol.list_devices(site_id).path)
         response.raise_for_status()
         content = response.json()
         for device_data in content.get("items"):
@@ -430,7 +420,7 @@ class SomfyProtectApi:
         Returns:
             Device: Device returned by the API.
         """
-        response = self.get(f"/v3/site/{site_id}/device/{device_id}")
+        response = self.get(protocol.get_device(site_id, device_id).path)
         response.raise_for_status()
         return Device(**response.json())
 
