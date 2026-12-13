@@ -6,7 +6,6 @@ import time
 from asyncio import current_task
 from collections import Counter, deque
 from collections.abc import Awaitable, Callable
-from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -52,6 +51,26 @@ _KEYS = frozenset(
         "device.status",
     }
 )
+
+
+class _ConnectionContext:
+    def __init__(
+        self,
+        socket: ClientWebSocketResponse,
+        prepared: ClientSession | None,
+    ) -> None:
+        self._socket = socket
+        self._prepared = prepared
+
+    async def __aenter__(self) -> ClientWebSocketResponse:
+        return self._socket
+
+    async def __aexit__(self, exc_type, exc, traceback) -> None:
+        try:
+            await self._socket.__aexit__(exc_type, exc, traceback)
+        finally:
+            if self._prepared is not None:
+                await self._prepared.close()
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,16 +127,76 @@ class EventStream:
         """Return connection and allowlisted frame counts for this listener."""
         return dict(self._counts)
 
-    async def _connect(self, session: ClientSession, token: Token) -> ClientWebSocketResponse:
-        async with self._budget.lock:
-            if self._budget.cooldown > 0:
-                raise RateLimitError(self._budget.cooldown)
+    async def _connect(
+        self, session: ClientSession, token: Token
+    ) -> _ConnectionContext:
+        recorded = False
+        requests = 0
+
+        async def single_handshake(request, handler):
+            nonlocal recorded, requests
             if self._validate is not None:
                 self._validate(token)
+            requests += 1
             self._budget.requests += 1
             try:
-                return await asyncio.wait_for(
-                    session.ws_connect(
+                response = await _single_send(request, handler)
+                recorded = True
+                try:
+                    self._budget.record(response.status, response.headers)
+                except BaseException:
+                    response.close()
+                    raise
+                return response
+            except (
+                SomfyConnectionError,
+                ClientError,
+                OSError,
+                asyncio.TimeoutError,
+            ):
+                self._budget.network_failures += 1
+                self._budget.checkpoint()
+                raise
+
+        prepared: ClientSession | None = None
+        if isinstance(session, ClientSession):
+            connector = session.connector
+            if connector is None:
+                raise ProtocolError("Somfy event session is closed")
+            prepared = ClientSession(
+                connector=connector,
+                connector_owner=False,
+                cookie_jar=session.cookie_jar,
+                headers=session.headers,
+                skip_auto_headers=session.skip_auto_headers,
+                auth=session.auth,
+                trust_env=session.trust_env,
+                raise_for_status=session.raise_for_status,
+                timeout=session.timeout,
+                trace_configs=session.trace_configs,
+                middlewares=(single_handshake,),
+            )
+            target = prepared
+        else:
+            target = session
+        socket: ClientWebSocketResponse | None = None
+        async with self._budget.lock:
+            if self._budget.cooldown > 0:
+                if prepared is not None:
+                    await prepared.close()
+                raise RateLimitError(self._budget.cooldown)
+            if self._validate is not None:
+                try:
+                    self._validate(token)
+                except BaseException:
+                    if prepared is not None:
+                        await prepared.close()
+                    raise
+            if prepared is None:
+                self._budget.requests += 1
+            try:
+                socket = await asyncio.wait_for(
+                    target.ws_connect(
                         _ENDPOINT.with_query(token=token.access),
                         heartbeat=15,
                         max_msg_size=262_144,
@@ -125,8 +204,10 @@ class EventStream:
                     ),
                     timeout=10,
                 )
+                return _ConnectionContext(socket, prepared)
             except (WSServerHandshakeError, ClientResponseError) as error:
-                self._budget.record(error.status, error.headers or {})
+                if not recorded:
+                    self._budget.record(error.status, error.headers or {})
                 if error.status in (401, 403):
                     if self._rejected is not None:
                         self._rejected(token)
@@ -138,45 +219,15 @@ class EventStream:
                 OSError,
                 asyncio.TimeoutError,
             ):
-                self._budget.network_failures += 1
-                self._budget.checkpoint()
+                if not requests:
+                    self._budget.network_failures += 1
+                    self._budget.checkpoint()
                 raise
             finally:
+                if prepared is not None and socket is None:
+                    await prepared.close()
                 if self._budget.cooldown <= 0:
                     self._budget.checkpoint()
-
-    @asynccontextmanager
-    async def _single_send_session(
-        self,
-        source: ClientSession,
-        token: Token,
-    ):
-        if not isinstance(source, ClientSession):
-            yield source
-            return
-
-        async def single_handshake(request, handler):
-            if self._validate is not None:
-                self._validate(token)
-            return await _single_send(request, handler)
-
-        connector = source.connector
-        if connector is None:
-            raise ProtocolError("Somfy event session is closed")
-        async with ClientSession(
-            connector=connector,
-            connector_owner=False,
-            cookie_jar=source.cookie_jar,
-            headers=source.headers,
-            skip_auto_headers=source.skip_auto_headers,
-            auth=source.auth,
-            trust_env=source.trust_env,
-            raise_for_status=source.raise_for_status,
-            timeout=source.timeout,
-            trace_configs=source.trace_configs,
-            middlewares=(single_handshake,),
-        ) as prepared:
-            yield prepared
 
     async def _consume(
         self,
@@ -260,11 +311,10 @@ class EventStream:
                         raise RateLimitError(self._budget.cooldown)
                     token = await self._authorize(rejected)
                     rejected = None
-                    async with self._single_send_session(session, token) as prepared:
-                        async with await self._connect(prepared, token) as socket:
-                            opened_at = time.monotonic()
-                            self._counts["connections"] += 1
-                            await self._consume(socket, ready, handle)
+                    async with await self._connect(session, token) as socket:
+                        opened_at = time.monotonic()
+                        self._counts["connections"] += 1
+                        await self._consume(socket, ready, handle)
                 except AuthenticationError:
                     # Let the regular REST coordinator handle account reauthentication.
                     return
@@ -276,9 +326,10 @@ class EventStream:
                         self._rejected(token)
                     if opened_at is not None and time.monotonic() - opened_at >= 30:
                         allow_rejection_refresh = True
-                    if allow_rejection_refresh:
-                        rejected = token
-                        allow_rejection_refresh = False
+                    if not allow_rejection_refresh:
+                        return
+                    rejected = token
+                    allow_rejection_refresh = False
                 except RateLimitError:
                     self._counts["cooldown_waits"] += 1
                 except (

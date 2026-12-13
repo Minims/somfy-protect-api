@@ -106,6 +106,7 @@ async def test_real_handshake_consumes_acknowledges_and_filters() -> None:
         call(events.Event("alarm.trespass", "fixture-site", None, True))
     ]
     assert budget.diagnostics()["requests"] == 1
+    assert budget.diagnostics()["status_codes"] == {"101": 1}
 
 
 @pytest.mark.parametrize("status", [401, 403])
@@ -129,6 +130,7 @@ async def test_real_handshake_preserves_token_rejection_with_raise_for_status(
     assert calls == 1
     assert stream.diagnostics() == {}
     assert stream._budget.diagnostics()["requests"] == 1
+    assert stream._budget.diagnostics()["status_codes"] == {str(status): 1}
 
 
 @pytest.mark.parametrize("status", [429, 503])
@@ -183,6 +185,7 @@ async def test_redirect_is_rejected_before_token_reaches_target() -> None:
                         await stream._connect(session, TOKEN)
 
     assert redirected == 0
+    assert stream._budget.diagnostics()["status_codes"] == {"307": 1}
 
 
 async def test_listener_reconnects_after_oauth_network_error(monkeypatch) -> None:
@@ -348,3 +351,42 @@ async def test_client_close_cancels_waiting_listener() -> None:
     with pytest.raises(asyncio.CancelledError):
         await listener
     await session.close()
+
+
+async def test_rejected_socket_token_refreshes_only_once(monkeypatch) -> None:
+    original = Token("fixture-old", "fixture-refresh", 4_000_000_000)
+    refreshed = Token("fixture-new", "fixture-refresh", 4_000_000_000)
+    client = SomfyClient(
+        Mock(),
+        {
+            "access_token": original.access,
+            "refresh_token": original.refresh,
+            "expires_at": original.expires_at,
+        },
+    )
+    client._transport.exchange = AsyncMock(return_value=refreshed)
+    stream = client.event_stream()
+    stream._connect = AsyncMock(
+        side_effect=[events._RejectedToken, events._RejectedToken]
+    )
+    sleep = AsyncMock()
+    monkeypatch.setattr(
+        events,
+        "asyncio",
+        SimpleNamespace(
+            sleep=sleep,
+            wait_for=asyncio.wait_for,
+            TimeoutError=asyncio.TimeoutError,
+        ),
+    )
+    monkeypatch.setattr(events, "_backoff", lambda attempt, base, cap: 1)
+
+    await stream.run(
+        Mock(trace_configs=[events.event_redirect_trace()]),
+        Mock(),
+        Mock(),
+    )
+
+    client._transport.exchange.assert_awaited_once()
+    assert stream._connect.await_count == 2
+    assert [item.args[0] for item in sleep.await_args_list] == [1]

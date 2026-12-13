@@ -84,11 +84,10 @@ async def test_reconnect_reconciles_and_forces_at_most_one_refresh(monkeypatch) 
     sockets = [
         Socket("websocket.connection.ready", "websocket.error.token"),
         Socket({"key": "websocket.connection.ready"}, {"key": "websocket.error.token"}),
-        Socket({"key": "websocket.connection.ready"}),
     ]
     stream = events.EventStream(authorize, RequestBudget())
     monkeypatch.setattr(
-        stream, "_connect", AsyncMock(side_effect=[*sockets, asyncio.CancelledError])
+        stream, "_connect", AsyncMock(side_effect=sockets)
     )
     sleep = AsyncMock()
     monkeypatch.setattr(
@@ -96,11 +95,10 @@ async def test_reconnect_reconciles_and_forces_at_most_one_refresh(monkeypatch) 
     )
     monkeypatch.setattr(events, "_backoff", lambda attempt, base, cap: 2**attempt)
     ready = Mock()
-    with pytest.raises(asyncio.CancelledError):
-        await stream.run(Socket(), ready, Mock())
-    assert authorize.await_args_list == [call(None), call(original), call(None), call(None)]
-    assert ready.call_count == 3
-    assert [args.args[0] for args in sleep.await_args_list] == [1, 2, 4]
+    await stream.run(Socket(), ready, Mock())
+    assert authorize.await_args_list == [call(None), call(original)]
+    assert ready.call_count == 2
+    assert [args.args[0] for args in sleep.await_args_list] == [1]
     assert all(socket.closed for socket in sockets)
 
 
