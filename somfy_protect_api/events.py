@@ -1,0 +1,219 @@
+"""Portable Somfy event stream, derived from SomfyProtect2MQTT 2026.12.2."""
+
+import asyncio
+import json
+import time
+from collections import Counter, deque
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from types import SimpleNamespace
+
+from aiohttp import (
+    ClientError,
+    ClientSession,
+    ClientWebSocketResponse,
+    ClientWSTimeout,
+    TraceConfig,
+    TraceRequestRedirectParams,
+    WSMsgType,
+    WSServerHandshakeError,
+)
+from yarl import URL
+
+from ._async_transport import (
+    AuthenticationError,
+    ProtocolError,
+    RateLimitError,
+    RequestBudget,
+    Token,
+    _backoff,
+)
+
+_ENDPOINT = URL("wss://websocket.myfox.io/events/websocket")
+_READY = "websocket.connection.ready"
+_REJECTED = "websocket.error.token"
+_KEYS = frozenset(
+    {
+        "security.level.change",
+        "alarm.trespass",
+        "alarm.panic",
+        "alarm.end",
+        "alarm.domestic.fire",
+        "alarm.domestic.fire.end",
+        "camerastatus.shutter.close",
+        "camerastatus.shutter.open",
+        "device.status",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Event:
+    """An allowlisted event without credentials, payloads, or media URLs."""
+
+    kind: str
+    site_id: str | None
+    device_id: str | None
+    pir_alarm: bool
+
+
+def _identifier(value: object) -> str | None:
+    return value if isinstance(value, str) and 0 < len(value) <= 256 else None
+
+
+async def _reject_redirect(
+    session: ClientSession, context: SimpleNamespace, params: TraceRequestRedirectParams
+) -> None:
+    params.response.close()
+    raise ProtocolError("Unexpected Somfy event redirect")
+
+
+def event_redirect_trace() -> TraceConfig:
+    """Prevent a token-bearing WebSocket handshake from following a redirect."""
+    trace = TraceConfig()
+    trace.on_request_redirect.append(_reject_redirect)
+    return trace
+
+
+class EventStream:
+    """Consume Somfy events using a shared token provider and cooldown gate."""
+
+    def __init__(
+        self,
+        authorize: Callable[[Token | None], Awaitable[Token]],
+        budget: RequestBudget,
+    ) -> None:
+        self._authorize = authorize
+        self._budget = budget
+        self._seen: deque[str | int] = deque(maxlen=256)
+        self._counts: Counter[str] = Counter()
+
+    def diagnostics(self) -> dict[str, int]:
+        """Return connection and allowlisted frame counts for this listener."""
+        return dict(self._counts)
+
+    async def _connect(self, session: ClientSession, token: Token) -> ClientWebSocketResponse:
+        async with self._budget.lock:
+            if self._budget.cooldown > 0:
+                raise RateLimitError(self._budget.cooldown)
+            try:
+                return await asyncio.wait_for(
+                    session.ws_connect(
+                        _ENDPOINT.with_query(token=token.access),
+                        heartbeat=15,
+                        max_msg_size=262_144,
+                        timeout=ClientWSTimeout(ws_close=5),
+                    ),
+                    timeout=10,
+                )
+            except WSServerHandshakeError as error:
+                self._budget.limit_from_response(error.status, error.headers or {})
+                if error.status in (401, 403):
+                    raise _RejectedToken from None
+                raise ProtocolError("Somfy event handshake failed") from None
+
+    async def _consume(
+        self,
+        socket: ClientWebSocketResponse,
+        ready: Callable[[], None],
+        handle: Callable[[Event], None],
+    ) -> None:
+        connected = False
+        async for message in socket:
+            if message.type != WSMsgType.TEXT:
+                continue
+            try:
+                data = json.loads(message.data)
+            except (ValueError, RecursionError):
+                data = message.data.strip()
+            if isinstance(data, str) and data in (_READY, _REJECTED):
+                data = {"key": data}
+            if not isinstance(data, dict):
+                continue
+            kind = data.get("key")
+            if kind == _REJECTED:
+                raise _RejectedToken
+            if kind == _READY:
+                if not connected:
+                    connected = True
+                    self._counts["ready"] += 1
+                    ready()
+                continue
+            message_id = data.get("message_id")
+            if not isinstance(message_id, (str, int)) or not (
+                _identifier(message_id) is not None or type(message_id) is int
+            ):
+                continue
+            await socket.send_json({"ack": True, "message_id": message_id, "client": "Android"})
+            self._counts["acknowledged"] += 1
+            if not connected:
+                connected = True
+                ready()
+            if message_id in self._seen:
+                continue
+            self._seen.append(message_id)
+            if isinstance(kind, str) and kind in _KEYS:
+                self._counts[kind] += 1
+                handle(
+                    Event(
+                        kind,
+                        _identifier(data.get("site_id")),
+                        _identifier(data.get("device_id")),
+                        kind == "alarm.trespass" and data.get("device_type") == "pir",
+                    )
+                )
+
+    async def run(
+        self,
+        session: ClientSession,
+        ready: Callable[[], None],
+        handle: Callable[[Event], None],
+    ) -> None:
+        """Listen until cancelled using a session configured with event_redirect_trace.
+
+        The caller owns the session. Both callbacks must be nonblocking.
+        """
+        if not any(
+            _reject_redirect in trace.on_request_redirect for trace in session.trace_configs
+        ):
+            raise ValueError("Somfy event sessions must reject redirects")
+        failures = 0
+        rejected: Token | None = None
+        allow_rejection_refresh = True
+        while True:
+            opened_at: float | None = None
+            token: Token | None = None
+
+            try:
+                if self._budget.cooldown > 0:
+                    raise RateLimitError(self._budget.cooldown)
+                token = await self._authorize(rejected)
+                rejected = None
+                async with await self._connect(session, token) as socket:
+                    opened_at = time.monotonic()
+                    self._counts["connections"] += 1
+                    await self._consume(socket, ready, handle)
+            except AuthenticationError:
+                # Let the regular REST coordinator handle account reauthentication.
+                return
+            except _RejectedToken:
+                self._counts["token_rejections"] += 1
+                if opened_at is not None and time.monotonic() - opened_at >= 30:
+                    allow_rejection_refresh = True
+                if allow_rejection_refresh:
+                    rejected = token
+                    allow_rejection_refresh = False
+            except RateLimitError:
+                self._counts["cooldown_waits"] += 1
+            except (ClientError, OSError, asyncio.TimeoutError, ProtocolError):
+                self._counts["connection_errors"] += 1
+            if opened_at is not None and time.monotonic() - opened_at >= 30:
+                failures = 0
+                if rejected is None:
+                    allow_rejection_refresh = True
+            await asyncio.sleep(max(self._budget.cooldown, _backoff(failures, 2, 120)))
+            failures = min(failures + 1, 8)
+
+
+class _RejectedToken(Exception):
+    """The socket server rejected the credential used for this connection."""

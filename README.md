@@ -133,3 +133,21 @@ clients when they share a quota. Do not retry a dispatched control command.
 For offline testing, install `python -m pip install -e '.[async]' pytest pytest-asyncio aioresponses pytest-socket`
 and run
 `python -m pytest --disable-socket --allow-unix-socket --allow-hosts=127.0.0.1`.
+
+## WebSocket event hints
+
+Use a separate aiohttp session with redirect protection for the listener.
+Reuse the REST client's token and request budget. Inside an async function:
+
+```python
+from aiohttp import ClientSession
+from somfy_protect_api.events import event_redirect_trace
+
+async with ClientSession(trace_configs=[event_redirect_trace()]) as events:
+    await client.event_stream().run(events, on_ready, on_event)
+```
+
+Both callbacks are synchronous and must return quickly. Schedule reconciliation
+when the connection becomes ready and on relevant hints. The listener only
+exposes selected event types. Cancel and await the listener task before closing
+the client. This interface does not handle media signalling.

@@ -11,3 +11,7 @@ are used by a reduced aiohttp implementation with caller-owned token persistence
 The transport remains derived from the above release. The portable REST
 contracts and OAuth client registration follow Minims/somfy-protect-api
 development commit 0cc1042ddf5e69f340b38e8e4ceddd4b87295ef3, GPL-3.0-only.
+
+The event client in `events.py` adapts the socket endpoint, acknowledgement
+and selected event keys from `somfy_protect/websocket` at the
+SomfyProtect2MQTT revision above. The async transport uses aiohttp.
