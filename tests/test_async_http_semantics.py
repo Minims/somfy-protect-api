@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from aiohttp import ClientSession, web
+from aiohttp import ClientSession, TCPConnector, TraceConfig, web
 from somfy_protect_api import _async_transport as transport_module
 from somfy_protect_api import protocol
 from somfy_protect_api._async_transport import (
@@ -19,6 +19,7 @@ from somfy_protect_api._async_transport import (
     ConnectionError as SomfyConnectionError,
 )
 from somfy_protect_api.async_client import SecurityLevel, SomfyClient
+from tests.async_fixtures import DEVICE_PAYLOAD
 
 pytestmark = [
     pytest.mark.asyncio,
@@ -192,3 +193,84 @@ async def test_actual_401_refresh_failure_does_not_replay_command(stored_token):
 
     assert calls[("PUT", "/v3/site/fixture-site/security")] == 1
     assert calls[("POST", "/oauth/token")] == 0
+
+
+@pytest.mark.parametrize("refresh", [False, True], ids=["snapshot", "refresh-capture"])
+async def test_close_cancels_media_queued_in_connector(stored_token, refresh):
+    camera = ("fixture-site", "fixture-device")
+    media_path = protocol.snapshot(*camera, refresh=refresh).path
+    camera_path = protocol.get_device(*camera).path
+    close_path = protocol.device_action(*camera, "shutter_close").path
+    media_start = asyncio.Event()
+    occupying = asyncio.Event()
+    release = asyncio.Event()
+    queued = asyncio.Event()
+    reserved = asyncio.Event()
+    posts = []
+
+    async def handler(request):
+        if request.path == "/occupy":
+            occupying.set()
+            await release.wait()
+            return web.Response()
+        if request.path == camera_path:
+            return web.json_response(DEVICE_PAYLOAD)
+        posts.append(request.path)
+        if request.path == close_path:
+            assert await request.json() == {"action": "shutter_close"}
+        return web.Response(status=204)
+
+    trace = TraceConfig()
+
+    async def wait_for_occupied_slot(session, context, params):
+        if params.url.path == media_path:
+            media_start.set()
+            await occupying.wait()
+            context.media = True
+
+    async def observe_queue(session, context, params):
+        if getattr(context, "media", False):
+            queued.set()
+
+    trace.on_request_start.append(wait_for_occupied_slot)
+    trace.on_connection_queued_start.append(observe_queue)
+
+    async with local_server(handler) as base_url:
+        with patch.object(transport_module, "BASE_URL", base_url):
+            async with ClientSession(
+                connector=TCPConnector(limit=1), trace_configs=[trace]
+            ) as session:
+                client = SomfyClient(session, stored_token)
+                reserve = client._reserve_shutter_intent
+
+                def observe_close(key, *, closed):
+                    sequence = reserve(key, closed=closed)
+                    reserved.set()
+                    return sequence
+
+                async def occupy_slot():
+                    async with session.get(f"{base_url}/occupy") as response:
+                        await response.read()
+
+                operation = client.refresh_snapshot if refresh else client.snapshot
+                tasks = [asyncio.create_task(operation(*camera))]
+                try:
+                    # Let camera state resolve before occupying the only connection.
+                    await asyncio.wait_for(media_start.wait(), 2)
+                    tasks.append(asyncio.create_task(occupy_slot()))
+                    await asyncio.wait_for(queued.wait(), 2)
+                    with patch.object(client, "_reserve_shutter_intent", observe_close):
+                        tasks.append(asyncio.create_task(
+                            client.set_shutter(*camera, closed=True)
+                        ))
+                        await asyncio.wait_for(reserved.wait(), 2)
+                    release.set()
+                    media, _, _ = await asyncio.wait_for(asyncio.gather(*tasks), 2)
+                finally:
+                    release.set()
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert posts == [close_path]
+    assert media is (False if refresh else None)

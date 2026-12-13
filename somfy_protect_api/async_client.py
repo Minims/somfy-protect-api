@@ -202,6 +202,7 @@ class SomfyClient:
         self._auth_lock = asyncio.Lock()
         self._refresh_task: asyncio.Task[Token] | None = None
         self._media_lock = asyncio.Lock()
+        self._pending_capture: tuple[tuple[str, str], asyncio.Task[bytes]] | None = None
         self._media_sequence = 0
         self._shutter_intent: dict[tuple[str, str], tuple[int, bool]] = {}
         self._closing: set[tuple[str, str]] = set()
@@ -405,6 +406,10 @@ class SomfyClient:
         self._shutter_intent[key] = (sequence, closed)
         if closed:
             self._closing.add(key)
+            if self._pending_capture is not None:
+                camera, capture = self._pending_capture
+                if camera == key:
+                    capture.cancel()
         return sequence
 
     def _record_successful_shutter_command(
@@ -459,23 +464,45 @@ class SomfyClient:
             and device.online is not False
         )
 
-    async def snapshot(self, site_id: str, device_id: str) -> bytes | None:
-        """Read a JPEG only when fresh cloud device state confirms the shutter is open."""
+    async def _capture(self, site_id: str, device_id: str, *, refresh: bool) -> bytes:
+        # The media lock permits one capture task. CLOSE cancels it even while
+        # aiohttp is waiting for a connection after middleware validation.
         key = (site_id, device_id)
 
         def validate_privacy() -> None:
             if key in self._closing:
                 raise PrivacyGuardError
 
+        capture = asyncio.create_task(
+            self._rest(
+                protocol.snapshot(site_id, device_id, refresh=refresh),
+                image=not refresh,
+                validate=validate_privacy,
+            )
+        )
+        self._pending_capture = (key, capture)
+        try:
+            # Child cancellation is a result. Caller cancellation still propagates.
+            (result,) = await asyncio.gather(capture, return_exceptions=True)
+            if (
+                isinstance(result, asyncio.CancelledError)
+                and key in self._closing
+                and not self._closed
+            ):
+                raise PrivacyGuardError
+            if isinstance(result, BaseException):
+                raise result
+            return result
+        finally:
+            self._pending_capture = None
+
+    async def snapshot(self, site_id: str, device_id: str) -> bytes | None:
+        """Read a JPEG only when fresh cloud device state confirms the shutter is open."""
         async with self._media_lock:
             if not await self._camera_open(site_id, device_id):
                 return None
             try:
-                image = await self._rest(
-                    protocol.snapshot(site_id, device_id),
-                    image=True,
-                    validate=validate_privacy,
-                )
+                image = await self._capture(site_id, device_id, refresh=False)
             except PrivacyGuardError:
                 return None
             if image and await self._camera_open(site_id, device_id):
@@ -484,20 +511,11 @@ class SomfyClient:
 
     async def refresh_snapshot(self, site_id: str, device_id: str) -> bool:
         """Request a fresh cloud capture if the shutter is open."""
-        key = (site_id, device_id)
-
-        def validate_privacy() -> None:
-            if key in self._closing:
-                raise PrivacyGuardError
-
         async with self._media_lock:
             if not await self._camera_open(site_id, device_id):
                 return False
             try:
-                await self._rest(
-                    protocol.snapshot(site_id, device_id, refresh=True),
-                    validate=validate_privacy,
-                )
+                await self._capture(site_id, device_id, refresh=True)
             except PrivacyGuardError:
                 return False
             return True
