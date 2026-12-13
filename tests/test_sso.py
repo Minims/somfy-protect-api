@@ -43,6 +43,28 @@ def test_password_grant_uses_jwt_timeout_and_callback(transport):
     assert saved == [token]
 
 
+@pytest.mark.parametrize(
+    "credentials",
+    [
+        {},
+        {"username": "user"},
+        {"password": "password"},
+    ],
+)
+def test_password_grant_rejects_incomplete_credentials_before_request(
+    credentials, transport
+):
+    sso = SomfyProtectSso(**credentials)
+    wire = transport(sso)
+
+    with pytest.raises(
+        ValueError, match="A username and password are required"
+    ):
+        sso.request_token()
+
+    assert wire.requests == []
+
+
 @pytest.mark.parametrize("status", [401, 403])
 def test_auth_refusal_refreshes_once_and_shares_token(status, transport):
     sso = SomfyProtectSso(
@@ -235,9 +257,17 @@ def test_token_only_session_can_refresh_and_persist(transport):
     assert len(saved) == 1
 
 
-@pytest.mark.parametrize("credentials", [{}, {
-    "username": "user", "password": "password", "allow_password_fallback": False
-}])
+@pytest.mark.parametrize(
+    "credentials",
+    [
+        {},
+        {
+            "username": "user",
+            "password": "password",
+            "allow_password_fallback": False,
+        },
+    ],
+)
 def test_refresh_policy_does_not_send_password_on_rejection(transport, credentials):
     from oauthlib.oauth2 import InvalidGrantError
 
