@@ -197,7 +197,9 @@ class SomfyClient:
         self._auth_lock = asyncio.Lock()
         self._refresh_task: asyncio.Task[Token] | None = None
         self._media_lock = asyncio.Lock()
-        self._closing: set[tuple[str, str]] = set()
+        self._media_sequence = 0
+        self._closing: dict[tuple[str, str], int] = {}
+        self._close_sent: dict[tuple[str, str], int] = {}
         self._closed = False
 
     def diagnostics(self) -> dict[str, int | dict[str, int]]:
@@ -239,8 +241,9 @@ class SomfyClient:
             raise AuthenticationError("Somfy session is missing")
         if current is not rejected and current.expires_at > time.time() + 30:
             return current
-        self._budget.refresh_started(rejected=current is rejected)
-        task = asyncio.create_task(self._refresh(current))
+        task = asyncio.create_task(
+            self._refresh(current, rejected=current is rejected)
+        )
         task.add_done_callback(self._consume_refresh_result)
         self._refresh_task = task
         # A camera proxy or another caller can time out during a token rotation.
@@ -251,13 +254,23 @@ class SomfyClient:
         if not task.cancelled():
             task.exception()
 
-    async def _refresh(self, current: Token) -> Token:
+    async def _refresh(self, current: Token, *, rejected: bool) -> Token:
         async with self._auth_lock:
             self._check_open()
+            latest = self._token
+            if latest is None:
+                raise AuthenticationError("Somfy session is missing")
+            if latest is not current:
+                if latest.expires_at > time.time() + 30:
+                    return latest
+                current = latest
+                rejected = False
+            self._budget.refresh_started(rejected=rejected)
             try:
                 token = await self._transport.exchange(previous=current)
             except AuthenticationError:
-                self._token = None
+                if self._token is current:
+                    self._token = None
                 self._budget.refresh_failed()
                 raise
             except SomfyError:
@@ -300,37 +313,87 @@ class SomfyClient:
             if site.id != site_id:
                 raise ProtocolError("Somfy returned a different site")
             sites[site_id] = site
+            confirmations = {
+                key: sequence
+                for key, sequence in self._close_sent.items()
+                if self._closing.get(key) == sequence
+            }
             for raw in items_payload(await self._rest(protocol.list_devices(site_id))):
                 device = _device(site_id, raw)
                 key = (site_id, device.id)
                 devices[key] = device
-                if device.shutter is ShutterState.CLOSED:
-                    self._closing.discard(key)
+                self._record_shutter_state(key, device.shutter, confirmations)
         return Inventory(sites, devices)
 
     async def set_security(self, site_id: str, level: SecurityLevel) -> None:
         """Set a supported alarm mode once."""
         await self._rest(protocol.set_security(site_id, level.value))
 
+    def _reserve_shutter_intent(
+        self, key: tuple[str, str], *, closed: bool
+    ) -> int:
+        self._media_sequence += 1
+        sequence = self._media_sequence
+        if closed:
+            self._closing[key] = sequence
+            self._close_sent.pop(key, None)
+        return sequence
+
+    def _record_shutter_command(
+        self, key: tuple[str, str], sequence: int, *, closed: bool
+    ) -> None:
+        if closed:
+            if self._closing.get(key) == sequence:
+                self._close_sent[key] = sequence
+            return
+        if self._closing.get(key, sequence) <= sequence:
+            self._closing.pop(key, None)
+            self._close_sent.pop(key, None)
+
+    def _record_shutter_state(
+        self,
+        key: tuple[str, str],
+        shutter: ShutterState | None,
+        confirmations: dict[tuple[str, str], int],
+    ) -> None:
+        pending = confirmations.get(key)
+        if (
+            shutter is ShutterState.CLOSED
+            and pending is not None
+            and self._closing.get(key) == pending
+            and self._close_sent.get(key) == pending
+        ):
+            self._closing.pop(key, None)
+            self._close_sent.pop(key, None)
+
     async def set_shutter(self, site_id: str, device_id: str, *, closed: bool) -> None:
         """Move the physical privacy shutter once."""
+        key = (site_id, device_id)
+        sequence = self._reserve_shutter_intent(key, closed=closed)
         async with self._media_lock:
-            key = (site_id, device_id)
-            if closed:
-                self._closing.add(key)
-            await self._rest(
-                protocol.device_action(
-                    site_id, device_id, "shutter_close" if closed else "shutter_open"
+            try:
+                await self._rest(
+                    protocol.device_action(
+                        site_id, device_id, "shutter_close" if closed else "shutter_open"
+                    )
                 )
-            )
-            if not closed:
-                self._closing.discard(key)
+            except (ConnectionError, asyncio.CancelledError):
+                self._record_shutter_command(key, sequence, closed=closed)
+                raise
+            self._record_shutter_command(key, sequence, closed=closed)
 
     async def _camera(self, site_id: str, device_id: str) -> Device | None:
+        key = (site_id, device_id)
+        confirmations = {
+            key: sequence
+            for key, sequence in self._close_sent.items()
+            if self._closing.get(key) == sequence
+        }
         raw = object_payload(await self._rest(protocol.get_device(site_id, device_id)))
         device = _device(site_id, raw)
         if device.id != device_id or raw.get("site_id") != site_id or not device.camera:
             return None
+        self._record_shutter_state(key, device.shutter, confirmations)
         return device
 
     async def confirm_shutter(self, site_id: str, device_id: str, target: ShutterState) -> bool:
@@ -339,8 +402,6 @@ class SomfyClient:
             await asyncio.sleep(delay)
             device = await self._camera(site_id, device_id)
             if device is not None and device.online is not False and device.shutter is target:
-                if target is ShutterState.CLOSED:
-                    self._closing.discard((site_id, device_id))
                 return True
         return False
 
@@ -349,8 +410,6 @@ class SomfyClient:
         if device is None:
             return False
         key = (site_id, device_id)
-        if device.shutter is ShutterState.CLOSED:
-            self._closing.discard(key)
         return (
             key not in self._closing
             and device.shutter is ShutterState.OPEN

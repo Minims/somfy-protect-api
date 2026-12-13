@@ -1,6 +1,7 @@
 """Somfy HTTP, OAuth, and privacy behavior."""
 
 import asyncio
+import json
 import time
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -323,3 +324,205 @@ async def test_single_send_middleware_translates_aiohttp_retryable_errors(http, 
     with pytest.raises(SomfyConnectionError):
         await middleware(request, handler)
     handler.assert_awaited_once_with(request)
+
+
+async def test_close_intent_blocks_snapshot_before_media_lock(stored_token):
+    """A queued close prevents an in-flight JPEG from escaping."""
+    image_started = asyncio.Event()
+    release_image = asyncio.Event()
+    close_reserved = asyncio.Event()
+    client = SomfyClient(Mock(), stored_token)
+    camera = Mock(shutter=ShutterState.OPEN, online=True)
+    client._camera = AsyncMock(return_value=camera)
+    rest = AsyncMock(return_value=b"")
+
+    async def controlled_rest(request, **kwargs):
+        if request.path.endswith("/snapshot"):
+            image_started.set()
+            await release_image.wait()
+            return JPEG
+        return await rest(request, **kwargs)
+
+    client._rest = controlled_rest
+    reserve = client._reserve_shutter_intent
+
+    def observe_reservation(key, *, closed):
+        sequence = reserve(key, closed=closed)
+        if closed:
+            close_reserved.set()
+        return sequence
+
+    client._reserve_shutter_intent = observe_reservation
+    snapshot = asyncio.create_task(
+        client.snapshot("fixture-site", "fixture-device")
+    )
+    await asyncio.wait_for(image_started.wait(), 2)
+    close = asyncio.create_task(
+        client.set_shutter("fixture-site", "fixture-device", closed=True)
+    )
+    await asyncio.wait_for(close_reserved.wait(), 2)
+
+    release_image.set()
+    assert await snapshot is None
+    await close
+    rest.assert_awaited_once()
+
+
+async def test_newer_queued_close_survives_older_open_command(stored_token):
+    """An older open cannot erase a close intent queued behind it."""
+    key = ("fixture-site", "fixture-device")
+    client = SomfyClient(Mock(), stored_token)
+    client._camera = AsyncMock(
+        return_value=Mock(shutter=ShutterState.OPEN, online=True)
+    )
+    client._rest = AsyncMock(return_value=b"")
+    reserved = asyncio.Queue()
+    reserve = client._reserve_shutter_intent
+
+    def observe_reservation(reserved_key, *, closed):
+        sequence = reserve(reserved_key, closed=closed)
+        reserved.put_nowait((closed, sequence))
+        return sequence
+
+    client._reserve_shutter_intent = observe_reservation
+    await client._media_lock.acquire()
+    commands = []
+    for closed in (True, False, True):
+        commands.append(
+            asyncio.create_task(
+                client.set_shutter(key[0], key[1], closed=closed)
+            )
+        )
+        assert (await asyncio.wait_for(reserved.get(), 2))[0] is closed
+    client._media_lock.release()
+    await asyncio.gather(*commands)
+
+    assert client._closing == {key: 3}
+    assert client._close_sent == {key: 3}
+    assert await client.snapshot(key[0], key[1]) is None
+    assert [call.args[0].payload for call in client._rest.await_args_list] == [
+        {"action": "shutter_close"},
+        {"action": "shutter_open"},
+        {"action": "shutter_close"},
+    ]
+
+
+async def test_cancelled_or_failed_close_intent_remains_safe(stored_token):
+    """Cancellation and command failure never make the camera implicitly open."""
+    key = ("fixture-site", "fixture-device")
+    client = SomfyClient(Mock(), stored_token)
+    registered = asyncio.Event()
+    reserve = client._reserve_shutter_intent
+
+    def observe_reservation(reserved_key, *, closed):
+        sequence = reserve(reserved_key, closed=closed)
+        registered.set()
+        return sequence
+
+    client._reserve_shutter_intent = observe_reservation
+    await client._media_lock.acquire()
+    close = asyncio.create_task(
+        client.set_shutter(key[0], key[1], closed=True)
+    )
+    await asyncio.wait_for(registered.wait(), 2)
+    close.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await close
+    client._media_lock.release()
+    assert client._closing[key] == 1
+
+    client._rest = AsyncMock(side_effect=SomfyConnectionError("fixture"))
+    with pytest.raises(SomfyConnectionError):
+        await client.set_shutter(key[0], key[1], closed=True)
+    assert client._closing[key] == 2
+    assert client._close_sent[key] == 2
+
+
+async def test_stale_closed_response_cannot_clear_newer_close(stored_token):
+    """A response fetched for an older close cannot confirm a newer request."""
+    key = ("fixture-site", "fixture-device")
+    client = SomfyClient(Mock(), stored_token)
+    read_started = asyncio.Event()
+    release_read = asyncio.Event()
+
+    async def rest(request, **kwargs):
+        if request.method == "GET":
+            read_started.set()
+            await release_read.wait()
+            return json.dumps(
+                {
+                    **DEVICE_PAYLOAD,
+                    "status": {
+                        **DEVICE_PAYLOAD["status"],
+                        "shutter_state": "closed",
+                    },
+                }
+            ).encode()
+        return b""
+
+    client._rest = rest
+    await client.set_shutter(key[0], key[1], closed=True)
+    stale_read = asyncio.create_task(client._camera(key[0], key[1]))
+    await asyncio.wait_for(read_started.wait(), 2)
+    await client.set_shutter(key[0], key[1], closed=True)
+    release_read.set()
+    await stale_read
+
+    assert client._closing == {key: 2}
+    assert client._close_sent == {key: 2}
+
+
+async def test_refresh_rechecks_token_after_auth_lock(stored_token):
+    """A refresh queued behind login cannot exchange or overwrite the old token."""
+    client = SomfyClient(Mock(), stored_token, Mock())
+    old = client._token
+    assert old is not None
+    fresh = type(old)("login-access", "login-refresh", time.time() + 3600)
+    password_exchange_started = asyncio.Event()
+    release_login = asyncio.Event()
+    exchange = AsyncMock()
+
+    async def controlled_exchange(*, username="", password="", previous=None):
+        if previous is None:
+            password_exchange_started.set()
+            await release_login.wait()
+            return fresh
+        raise AssertionError("stale token must not be exchanged")
+
+    exchange.side_effect = controlled_exchange
+    client._transport.exchange = exchange
+    client._rest = AsyncMock(return_value=b'{"items":[]}')
+    login = asyncio.create_task(client.login("fixture-user", "fixture-password"))
+    await asyncio.wait_for(password_exchange_started.wait(), 2)
+    refresh = asyncio.create_task(client._refresh(old, rejected=True))
+    loop = asyncio.get_running_loop()
+    refresh_waiting = asyncio.Event()
+    loop.call_soon(refresh_waiting.set)
+    await refresh_waiting.wait()
+    release_login.set()
+
+    assert await refresh is fresh
+    await login
+    assert client._token is fresh
+    exchange.assert_awaited_once_with(
+        username="fixture-user", password="fixture-password"
+    )
+
+
+async def test_refresh_uses_replacement_token_when_it_also_needs_refresh(
+    stored_token,
+):
+    """A replacement token is refreshed instead of reviving the stale credential."""
+    client = SomfyClient(Mock(), stored_token)
+    old = client._token
+    assert old is not None
+    replacement = type(old)("replacement-access", "replacement-refresh", 0)
+    refreshed = type(old)("refreshed-access", "refreshed-refresh", time.time() + 3600)
+    client._token = replacement
+    client._transport.exchange = AsyncMock(return_value=refreshed)
+
+    result = await client._refresh(old, rejected=True)
+
+    assert result is refreshed
+    assert client._token is refreshed
+    client._transport.exchange.assert_awaited_once_with(previous=replacement)

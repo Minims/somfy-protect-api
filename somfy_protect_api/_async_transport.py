@@ -351,6 +351,7 @@ class Transport:
                 json=payload,
                 timeout=TIMEOUT,
                 allow_redirects=False,
+                raise_for_status=False,
                 middlewares=(_single_send,),
             ) as response:
                 status = response.status
