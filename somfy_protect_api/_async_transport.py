@@ -323,7 +323,6 @@ class Transport:
                 raise RateLimitError(remaining)
             if validate is not None:
                 validate()
-            self._budget.requests += 1
             try:
                 return await self._request_locked(
                     method,
@@ -364,6 +363,7 @@ class Transport:
         ) -> ClientResponse:
             if validate is not None:
                 validate()
+            self._budget.requests += 1
             return await _single_send(request, handler)
         try:
             async with self._session.request(

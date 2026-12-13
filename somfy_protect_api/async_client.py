@@ -43,6 +43,10 @@ class SecurityLevel(_StringEnum):
     PARTIAL = "partial"
 
 
+class PrivacyGuardError(SomfyError):
+    """Media access is blocked by a local privacy-shutter intent."""
+
+
 class ShutterState(_StringEnum):
     """Known physical shutter positions."""
 
@@ -327,6 +331,7 @@ class SomfyClient:
         request: protocol.Request,
         *,
         image: bool = False,
+        validate: Callable[[], None] | None = None,
     ) -> bytes:
         method, path, payload = request
         task = asyncio.current_task()
@@ -344,7 +349,7 @@ class SomfyClient:
                         path,
                         payload=payload,
                         image=image,
-                        validate=lambda: self._validate_token(token),
+                        validate=lambda: self._validate_request(token, validate),
                         rejected=lambda rejected: self._reject_token(rejected),
                     )
                 except TokenChangedError:
@@ -364,6 +369,13 @@ class SomfyClient:
         finally:
             if not tracked:
                 self._operations.discard(task)
+
+    def _validate_request(
+        self, token: Token, validate: Callable[[], None] | None
+    ) -> None:
+        self._validate_token(token)
+        if validate is not None:
+            validate()
 
     async def inventory(self) -> Inventory:
         """List sites and devices using the API's stable identifiers."""
@@ -435,10 +447,12 @@ class SomfyClient:
         return False
 
     async def _camera_open(self, site_id: str, device_id: str) -> bool:
+        key = (site_id, device_id)
+        if key in self._closing:
+            return False
         device = await self._camera(site_id, device_id)
         if device is None:
             return False
-        key = (site_id, device_id)
         return (
             key not in self._closing
             and device.shutter is ShutterState.OPEN
@@ -447,21 +461,43 @@ class SomfyClient:
 
     async def snapshot(self, site_id: str, device_id: str) -> bytes | None:
         """Read a JPEG only when fresh cloud device state confirms the shutter is open."""
+        key = (site_id, device_id)
+
+        def validate_privacy() -> None:
+            if key in self._closing:
+                raise PrivacyGuardError
+
         async with self._media_lock:
             if not await self._camera_open(site_id, device_id):
                 return None
-            image = await self._rest(
-                protocol.snapshot(site_id, device_id),
-                image=True,
-            )
+            try:
+                image = await self._rest(
+                    protocol.snapshot(site_id, device_id),
+                    image=True,
+                    validate=validate_privacy,
+                )
+            except PrivacyGuardError:
+                return None
             if image and await self._camera_open(site_id, device_id):
                 return image
         return None
 
     async def refresh_snapshot(self, site_id: str, device_id: str) -> bool:
         """Request a fresh cloud capture if the shutter is open."""
+        key = (site_id, device_id)
+
+        def validate_privacy() -> None:
+            if key in self._closing:
+                raise PrivacyGuardError
+
         async with self._media_lock:
             if not await self._camera_open(site_id, device_id):
                 return False
-            await self._rest(protocol.snapshot(site_id, device_id, refresh=True))
+            try:
+                await self._rest(
+                    protocol.snapshot(site_id, device_id, refresh=True),
+                    validate=validate_privacy,
+                )
+            except PrivacyGuardError:
+                return False
             return True

@@ -713,3 +713,44 @@ async def test_latest_open_only_releases_matching_camera_guard(stored_token):
 
     assert first not in client._closing
     assert second in client._closing
+
+
+async def test_blocked_media_skips_device_poll(stored_token):
+    """A local close guard avoids unnecessary cloud state polling."""
+    key = ("fixture-site", "fixture-device")
+    client = SomfyClient(Mock(), stored_token)
+    client._camera = AsyncMock()
+    client._closing.add(key)
+
+    assert await client.snapshot(*key) is None
+    assert await client.refresh_snapshot(*key) is False
+    client._camera.assert_not_awaited()
+
+
+@pytest.mark.parametrize("refresh", [False, True])
+async def test_close_reserved_after_camera_check_blocks_media_dispatch(
+    stored_token, refresh
+):
+    """Close intent is rechecked when a media request is admitted."""
+    key = ("fixture-site", "fixture-device")
+    client = SomfyClient(Mock(), stored_token)
+    client._camera = AsyncMock(
+        return_value=Mock(shutter=ShutterState.OPEN, online=True)
+    )
+    checked = False
+
+    async def rest(request, **kwargs):
+        if request.method == "POST":
+            nonlocal checked
+            kwargs["validate"]()
+            client._closing.add(key)
+            kwargs["validate"]()
+            checked = True
+        return JPEG
+
+    client._rest = rest
+    if refresh:
+        assert await client.refresh_snapshot(*key) is False
+    else:
+        assert await client.snapshot(*key) is None
+    assert checked is False
