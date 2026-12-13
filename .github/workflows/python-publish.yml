@@ -1,9 +1,8 @@
-# This workflow will upload a Python Package using Twine when a release is created
-# For more information see: https://help.github.com/en/actions/language-and-framework-guides/using-python-with-github-actions#publishing-to-package-registries
-
 name: Upload Python Package
 
 on:
+  push:
+    branches: [dev]
   release:
     types: [created]
 
@@ -22,10 +21,33 @@ jobs:
       run: |
         python -m pip install --upgrade pip
         pip install setuptools wheel twine aenum
+    - name: Set development version
+      if: github.event_name == 'push'
+      run: |
+        python - <<'PY'
+        import os
+        import tomllib
+        from pathlib import Path
+
+        pyproject = Path("pyproject.toml")
+        current_version = tomllib.loads(pyproject.read_text(encoding="utf-8"))["tool"]["poetry"]["version"]
+        major, minor, patch = map(int, current_version.split("."))
+        version = f"{major}.{minor}.{patch + 1}.dev{os.environ['GITHUB_RUN_NUMBER']}"
+
+        for path, prefix in ((pyproject, 'version = '), (Path("setup.py"), '"version": ')):
+            contents = path.read_text(encoding="utf-8")
+            version_entry = f'{prefix}"{current_version}"'
+            if contents.count(version_entry) != 1:
+                raise SystemExit(f"Expected one entry for version {current_version} in {path}")
+            path.write_text(contents.replace(version_entry, f'{prefix}"{version}"'), encoding="utf-8")
+
+        print(f"Building development version {version}")
+        PY
     - name: Build and publish
       env:
         TWINE_USERNAME: ${{ secrets.PYPI_USERNAME }}
         TWINE_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
+        TWINE_SKIP_EXISTING: ${{ github.event_name == 'push' }}
       run: |
         python setup.py sdist bdist_wheel
         twine upload dist/*
