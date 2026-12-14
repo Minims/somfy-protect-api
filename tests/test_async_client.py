@@ -1,7 +1,6 @@
 """Somfy HTTP, OAuth, and privacy behavior."""
 
 import asyncio
-import json
 import time
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -275,37 +274,52 @@ async def test_invalid_jpeg_cannot_be_returned(http, stored_token):
             await client.snapshot("fixture-site", "fixture-device")
 
 
-@pytest.mark.parametrize(
-    "response", [{"status": 204}, {"exception": aiohttp.ServerDisconnectedError()}]
-)
-async def test_pending_close_blocks_stale_open_state(http, stored_token, response):
-    """Treat stale open reports after a close request as unsafe until closed is observed."""
-    http.post(f"{DEVICE}/action", **response)
-    for shutter in ("opened", "closed", "opened", "opened"):
-        mock_shutter(http, shutter)
-    http.post(SNAPSHOT, body=JPEG, content_type="image/jpeg")
+@pytest.mark.parametrize("refresh", [False, True])
+async def test_external_open_restores_media_after_local_close(
+    http, stored_token, monkeypatch, refresh
+):
+    """Only fresh Somfy state governs access once the command finishes."""
+    monkeypatch.setattr("somfy_protect_api.async_client.SHUTTER_CONFIRM_DELAYS", (0,))
+    http.post(f"{DEVICE}/action", status=204)
+    mock_shutter(http, "closed")  # confirmation for the local command
+    mock_shutter(http, "closed")  # deny the first media request
+    mock_shutter(http, "opened")  # the Somfy app opened the shutter
+    if refresh:
+        http.post(REFRESH_SNAPSHOT, status=204)
+    else:
+        http.post(SNAPSHOT, body=JPEG, content_type="image/jpeg")
+        mock_shutter(http, "opened")
+
+    key = ("fixture-site", "fixture-device")
     async with ClientSession() as session:
         client = SomfyClient(session, stored_token)
-        if "exception" in response:
-            transport_rest = client._transport.rest
+        media = client.refresh_snapshot if refresh else client.snapshot
+        assert await client.set_shutter(*key, closed=True)
+        assert not await media(*key)
+        assert await media(*key) == (True if refresh else JPEG)
 
-            async def dispatched_failure(*args, **kwargs):
-                return await transport_rest(*args, **kwargs)
+    assert len(requests(http, "POST", f"{DEVICE}/action")) == 1
+    assert len(requests(http, "POST", REFRESH_SNAPSHOT if refresh else SNAPSHOT)) == 1
 
-            with (
-                patch.object(client._transport, "rest", dispatched_failure),
-                pytest.raises(SomfyConnectionError),
-            ):
-                await client.set_shutter(
-                    "fixture-site", "fixture-device", closed=True
-                )
-        else:
-            await client.set_shutter("fixture-site", "fixture-device", closed=True)
-        assert await client.snapshot("fixture-site", "fixture-device") is None
-        assert await client.snapshot("fixture-site", "fixture-device") is None
-        assert not requests(http, "POST", SNAPSHOT)
-        assert await client.snapshot("fixture-site", "fixture-device") is None
-    assert not requests(http, "POST", SNAPSHOT)
+
+@pytest.mark.parametrize("closed", [False, True])
+async def test_unconfirmed_shutter_command_is_reported_without_replay(
+    http, stored_token, monkeypatch, closed
+):
+    monkeypatch.setattr("somfy_protect_api.async_client.SHUTTER_CONFIRM_DELAYS", (0, 0))
+    http.post(f"{DEVICE}/action", status=204)
+    mock_shutter(http, None)
+    mock_shutter(http, "opened" if closed else "closed")
+    mock_shutter(http, "opened")
+    http.post(REFRESH_SNAPSHOT, status=204)
+
+    key = ("fixture-site", "fixture-device")
+    async with ClientSession() as session:
+        client = SomfyClient(session, stored_token)
+        assert await client.set_shutter(*key, closed=closed) is False
+        assert await client.refresh_snapshot(*key) is True
+
+    assert len(requests(http, "POST", f"{DEVICE}/action")) == 1
 
 
 async def test_single_send_middleware_translates_aiohttp_retryable_errors(http, stored_token):
@@ -325,221 +339,106 @@ async def test_single_send_middleware_translates_aiohttp_retryable_errors(http, 
     handler.assert_awaited_once_with(request)
 
 
-async def test_close_intent_blocks_snapshot_before_media_lock(stored_token):
-    """A queued close prevents an in-flight JPEG from escaping."""
-    image_started = asyncio.Event()
-    release_image = asyncio.Event()
-    close_reserved = asyncio.Event()
-    client = SomfyClient(Mock(), stored_token)
-    camera = Mock(shutter=ShutterState.OPEN, online=True)
-    client._camera = AsyncMock(return_value=camera)
-    rest = AsyncMock(return_value=b"")
-
-    async def controlled_rest(request, **kwargs):
-        if request.path.endswith("/snapshot"):
-            image_started.set()
-            await release_image.wait()
-            return JPEG
-        return await rest(request, **kwargs)
-
-    client._rest = controlled_rest
-    reserve = client._reserve_shutter_intent
-
-    def observe_reservation(key, *, closed):
-        sequence = reserve(key, closed=closed)
-        if closed:
-            close_reserved.set()
-        return sequence
-
-    client._reserve_shutter_intent = observe_reservation
-    snapshot = asyncio.create_task(
-        client.snapshot("fixture-site", "fixture-device")
-    )
-    await asyncio.wait_for(image_started.wait(), 2)
-    close = asyncio.create_task(
-        client.set_shutter("fixture-site", "fixture-device", closed=True)
-    )
-    await asyncio.wait_for(close_reserved.wait(), 2)
-
-    release_image.set()
-    assert await snapshot is None
-    await close
-    rest.assert_awaited_once()
-
-
-async def test_newer_queued_close_survives_older_open_command(stored_token):
-    """An older open cannot erase a close intent queued behind it."""
+@pytest.mark.parametrize("refresh", [False, True])
+async def test_closing_while_open_status_is_in_flight_blocks_media(stored_token, refresh):
     key = ("fixture-site", "fixture-device")
     client = SomfyClient(Mock(), stored_token)
-    client._camera = AsyncMock(
-        return_value=Mock(shutter=ShutterState.OPEN, online=True)
-    )
+    status_started = asyncio.Event()
+    release_status = asyncio.Event()
+    close_started = asyncio.Event()
+    open_camera = Mock(shutter=ShutterState.OPEN, online=True)
+
+    async def camera(*args):
+        status_started.set()
+        await release_status.wait()
+        return open_camera
+
+    async def close():
+        close_started.set()
+        return await client.set_shutter(*key, closed=True)
+
+    client._camera = camera
+    client.confirm_shutter = AsyncMock(return_value=True)
     client._rest = AsyncMock(return_value=b"")
-    reserved = asyncio.Queue()
-    reserve = client._reserve_shutter_intent
+    media = client.refresh_snapshot if refresh else client.snapshot
+    read = asyncio.create_task(media(*key))
+    await asyncio.wait_for(status_started.wait(), 2)
+    command = asyncio.create_task(close())
+    await asyncio.wait_for(close_started.wait(), 2)
+    release_status.set()
 
-    def observe_reservation(reserved_key, *, closed):
-        sequence = reserve(reserved_key, closed=closed)
-        reserved.put_nowait((closed, sequence))
-        return sequence
-
-    client._reserve_shutter_intent = observe_reservation
-    await client._media_lock.acquire()
-    commands = []
-    for closed in (True, False, True):
-        commands.append(
-            asyncio.create_task(
-                client.set_shutter(key[0], key[1], closed=closed)
-            )
-        )
-        assert (await asyncio.wait_for(reserved.get(), 2))[0] is closed
-    client._media_lock.release()
-    await asyncio.gather(*commands)
-
-    assert client._closing == {key}
-    assert client._shutter_intent[key] == (3, True)
-    assert await client.snapshot(key[0], key[1]) is None
-    assert [call.args[0].payload for call in client._rest.await_args_list] == [
-        {"action": "shutter_close"},
-        {"action": "shutter_open"},
-        {"action": "shutter_close"},
-    ]
+    assert await read is (False if refresh else None)
+    assert await command is True
+    client._rest.assert_awaited_once()
+    client.confirm_shutter.assert_awaited_once_with(*key, ShutterState.CLOSED)
 
 
-async def test_cancelled_or_failed_close_intent_remains_safe(stored_token):
-    """Cancellation and command failure never make the camera implicitly open."""
+async def test_older_confirmation_does_not_release_a_queued_close(stored_token):
     key = ("fixture-site", "fixture-device")
     client = SomfyClient(Mock(), stored_token)
-    registered = asyncio.Event()
-    reserve = client._reserve_shutter_intent
+    client._rest = AsyncMock(return_value=b"")
+    client._camera = AsyncMock(return_value=Mock(shutter=ShutterState.OPEN, online=True))
+    confirmations = asyncio.Queue()
+    pending_read = asyncio.Event()
+    pending_close = asyncio.Event()
 
-    def observe_reservation(reserved_key, *, closed):
-        sequence = reserve(reserved_key, closed=closed)
-        registered.set()
-        return sequence
+    async def confirm(*args):
+        release = asyncio.Event()
+        confirmations.put_nowait(release)
+        await release.wait()
+        return True
 
-    client._reserve_shutter_intent = observe_reservation
-    await client._media_lock.acquire()
-    close = asyncio.create_task(
-        client.set_shutter(key[0], key[1], closed=True)
-    )
-    await asyncio.wait_for(registered.wait(), 2)
-    close.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await close
-    client._media_lock.release()
-    assert key in client._closing
+    async def read():
+        pending_read.set()
+        return await client.snapshot(*key)
 
-    async def failed_after_dispatch(*args, **kwargs):
-        raise SomfyConnectionError("fixture")
+    async def close():
+        pending_close.set()
+        return await client.set_shutter(*key, closed=True)
 
-    client._rest = AsyncMock(side_effect=failed_after_dispatch)
-    with pytest.raises(SomfyConnectionError):
-        await client.set_shutter(key[0], key[1], closed=True)
-    assert key in client._closing
-    assert client._shutter_intent[key] == (2, True)
+    client.confirm_shutter = confirm
+    first = asyncio.create_task(client.set_shutter(*key, closed=True))
+    release_first = await asyncio.wait_for(confirmations.get(), 2)
+    waiting_media = asyncio.create_task(read())
+    await asyncio.wait_for(pending_read.wait(), 2)
+    second = asyncio.create_task(close())
+    await asyncio.wait_for(pending_close.wait(), 2)
+
+    client._camera.assert_not_awaited()
+    release_first.set()
+    release_second = await asyncio.wait_for(confirmations.get(), 2)
+    assert await first is True
+    assert await waiting_media is None
+    client._camera.assert_not_awaited()
+    assert not second.done()
+    release_second.set()
+    assert await second is True
+    assert client._rest.await_count == 2
 
 
-async def test_failed_open_does_not_clear_close_intent(stored_token):
-    """An ambiguous failed open cannot make a pending close look open."""
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_interrupted_close_does_not_block_a_fresh_open_status(stored_token, cancel):
     key = ("fixture-site", "fixture-device")
     client = SomfyClient(Mock(), stored_token)
-    client._rest = AsyncMock(
-        side_effect=[b"", SomfyConnectionError("fixture network error")]
-    )
-
-    await client.set_shutter(key[0], key[1], closed=True)
-    with pytest.raises(SomfyConnectionError):
-        await client.set_shutter(key[0], key[1], closed=False)
-
-    assert client._closing == {key}
-
-
-async def test_pending_open_invalidates_older_close_confirmation(stored_token):
-    """A stale CLOSED response cannot clear a close while opening is pending."""
-    key = ("fixture-site", "fixture-device")
-    client = SomfyClient(Mock(), stored_token)
-    open_started = asyncio.Event()
-    release_open = asyncio.Event()
+    client._camera = AsyncMock(return_value=Mock(shutter=ShutterState.OPEN, online=True))
+    dispatch_started = asyncio.Event()
 
     async def rest(request, **kwargs):
-        if request.payload == {"action": "shutter_open"}:
-            open_started.set()
-            await release_open.wait()
-            raise SomfyConnectionError("fixture network error")
+        if request.payload == {"action": "shutter_close"}:
+            dispatch_started.set()
+            if cancel:
+                await asyncio.Event().wait()
+            raise SomfyConnectionError("fixture")
         return b""
 
     client._rest = rest
-    await client.set_shutter(key[0], key[1], closed=True)
-    opening = asyncio.create_task(
-        client.set_shutter(key[0], key[1], closed=False)
-    )
-    await asyncio.wait_for(open_started.wait(), 2)
-    assert client._closing == {key}
-
-    release_open.set()
-    with pytest.raises(SomfyConnectionError):
-        await opening
-    client._camera = AsyncMock(
-        return_value=Mock(shutter=ShutterState.OPEN, online=True)
-    )
-    assert await client.snapshot(key[0], key[1]) is None
-
-
-async def test_close_cancelled_before_dispatch_remains_latched(stored_token):
-    """Cancellation before HTTP dispatch cannot create a closed confirmation."""
-    key = ("fixture-site", "fixture-device")
-    client = SomfyClient(Mock(), stored_token)
-    waiting = asyncio.Event()
-
-    async def rest(token, method, path, **kwargs):
-        waiting.set()
-        await asyncio.Event().wait()
-
-    client._transport.rest = rest
-    closing = asyncio.create_task(
-        client.set_shutter(key[0], key[1], closed=True)
-    )
-    await asyncio.wait_for(waiting.wait(), 2)
-    closing.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await closing
-
-    assert client._closing == {key}
-
-
-async def test_stale_closed_response_cannot_clear_newer_close(stored_token):
-    """A response fetched for an older close cannot confirm a newer request."""
-    key = ("fixture-site", "fixture-device")
-    client = SomfyClient(Mock(), stored_token)
-    read_started = asyncio.Event()
-    release_read = asyncio.Event()
-
-    async def rest(request, **kwargs):
-        if request.method == "GET":
-            read_started.set()
-            await release_read.wait()
-            return json.dumps(
-                {
-                    **DEVICE_PAYLOAD,
-                    "status": {
-                        **DEVICE_PAYLOAD["status"],
-                        "shutter_state": "closed",
-                    },
-                }
-            ).encode()
-        return b""
-
-    client._rest = rest
-    await client.set_shutter(key[0], key[1], closed=True)
-    stale_read = asyncio.create_task(client._camera(key[0], key[1]))
-    await asyncio.wait_for(read_started.wait(), 2)
-    await client.set_shutter(key[0], key[1], closed=True)
-    release_read.set()
-    await stale_read
-
-    assert client._closing == {key}
-    assert client._shutter_intent[key] == (2, True)
+    command = asyncio.create_task(client.set_shutter(*key, closed=True))
+    await asyncio.wait_for(dispatch_started.wait(), 2)
+    if cancel:
+        command.cancel()
+    with pytest.raises(asyncio.CancelledError if cancel else SomfyConnectionError):
+        await command
+    assert await client.refresh_snapshot(*key) is True
 
 
 async def test_refresh_rechecks_token_after_auth_lock(stored_token):
@@ -698,59 +597,3 @@ async def test_second_get_401_marks_refreshed_token_rejected(
     assert len(requests(http, "POST", OAUTH)) == 2
     command = requests(http, "PUT", f"{SITE}/fixture-site/security")[0]
     assert command.kwargs["headers"]["Authorization"] == "Bearer fixture-second-access"
-
-
-async def test_latest_open_only_releases_matching_camera_guard(stored_token):
-    """A successful open clears only its camera and only when still current."""
-    first = ("fixture-site", "camera-one")
-    second = ("fixture-site", "camera-two")
-    client = SomfyClient(Mock(), stored_token)
-    client._rest = AsyncMock(return_value=b"")
-
-    await client.set_shutter(*first, closed=True)
-    await client.set_shutter(*second, closed=True)
-    await client.set_shutter(*first, closed=False)
-
-    assert first not in client._closing
-    assert second in client._closing
-
-
-async def test_blocked_media_skips_device_poll(stored_token):
-    """A local close guard avoids unnecessary cloud state polling."""
-    key = ("fixture-site", "fixture-device")
-    client = SomfyClient(Mock(), stored_token)
-    client._camera = AsyncMock()
-    client._closing.add(key)
-
-    assert await client.snapshot(*key) is None
-    assert await client.refresh_snapshot(*key) is False
-    client._camera.assert_not_awaited()
-
-
-@pytest.mark.parametrize("refresh", [False, True])
-async def test_close_reserved_after_camera_check_blocks_media_dispatch(
-    stored_token, refresh
-):
-    """Close intent is rechecked when a media request is admitted."""
-    key = ("fixture-site", "fixture-device")
-    client = SomfyClient(Mock(), stored_token)
-    client._camera = AsyncMock(
-        return_value=Mock(shutter=ShutterState.OPEN, online=True)
-    )
-    checked = False
-
-    async def rest(request, **kwargs):
-        if request.method == "POST":
-            nonlocal checked
-            kwargs["validate"]()
-            client._closing.add(key)
-            kwargs["validate"]()
-            checked = True
-        return JPEG
-
-    client._rest = rest
-    if refresh:
-        assert await client.refresh_snapshot(*key) is False
-    else:
-        assert await client.snapshot(*key) is None
-    assert checked is False

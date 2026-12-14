@@ -196,7 +196,8 @@ async def test_actual_401_refresh_failure_does_not_replay_command(stored_token):
 
 
 @pytest.mark.parametrize("refresh", [False, True], ids=["snapshot", "refresh-capture"])
-async def test_close_cancels_media_queued_in_connector(stored_token, refresh):
+async def test_close_cancels_media_queued_in_connector(stored_token, refresh, monkeypatch):
+    monkeypatch.setattr("somfy_protect_api.async_client.SHUTTER_CONFIRM_DELAYS", (0,))
     camera = ("fixture-site", "fixture-device")
     media_path = protocol.snapshot(*camera, refresh=refresh).path
     camera_path = protocol.get_device(*camera).path
@@ -214,7 +215,10 @@ async def test_close_cancels_media_queued_in_connector(stored_token, refresh):
             await release.wait()
             return web.Response()
         if request.path == camera_path:
-            return web.json_response(DEVICE_PAYLOAD)
+            status = dict(DEVICE_PAYLOAD["status"])
+            if close_path in posts:
+                status["shutter_state"] = "closed"
+            return web.json_response({**DEVICE_PAYLOAD, "status": status})
         posts.append(request.path)
         if request.path == close_path:
             assert await request.json() == {"action": "shutter_close"}
@@ -241,12 +245,9 @@ async def test_close_cancels_media_queued_in_connector(stored_token, refresh):
                 connector=TCPConnector(limit=1), trace_configs=[trace]
             ) as session:
                 client = SomfyClient(session, stored_token)
-                reserve = client._reserve_shutter_intent
-
-                def observe_close(key, *, closed):
-                    sequence = reserve(key, closed=closed)
+                async def close_shutter():
                     reserved.set()
-                    return sequence
+                    return await client.set_shutter(*camera, closed=True)
 
                 async def occupy_slot():
                     async with session.get(f"{base_url}/occupy") as response:
@@ -259,13 +260,10 @@ async def test_close_cancels_media_queued_in_connector(stored_token, refresh):
                     await asyncio.wait_for(media_start.wait(), 2)
                     tasks.append(asyncio.create_task(occupy_slot()))
                     await asyncio.wait_for(queued.wait(), 2)
-                    with patch.object(client, "_reserve_shutter_intent", observe_close):
-                        tasks.append(asyncio.create_task(
-                            client.set_shutter(*camera, closed=True)
-                        ))
-                        await asyncio.wait_for(reserved.wait(), 2)
+                    tasks.append(asyncio.create_task(close_shutter()))
+                    await asyncio.wait_for(reserved.wait(), 2)
                     release.set()
-                    media, _, _ = await asyncio.wait_for(asyncio.gather(*tasks), 2)
+                    media, _, confirmed = await asyncio.wait_for(asyncio.gather(*tasks), 2)
                 finally:
                     release.set()
                     for task in tasks:
@@ -273,4 +271,5 @@ async def test_close_cancels_media_queued_in_connector(stored_token, refresh):
                     await asyncio.gather(*tasks, return_exceptions=True)
 
     assert posts == [close_path]
+    assert confirmed is True
     assert media is (False if refresh else None)

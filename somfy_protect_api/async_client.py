@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -203,9 +204,7 @@ class SomfyClient:
         self._refresh_task: asyncio.Task[Token] | None = None
         self._media_lock = asyncio.Lock()
         self._pending_capture: tuple[tuple[str, str], asyncio.Task[bytes]] | None = None
-        self._media_sequence = 0
-        self._shutter_intent: dict[tuple[str, str], tuple[int, bool]] = {}
-        self._closing: set[tuple[str, str]] = set()
+        self._closing: Counter[tuple[str, str]] = Counter()
         self._rejected_token: Token | None = None
         self._operations: set[asyncio.Task[object]] = set()
         self._closed = False
@@ -398,42 +397,29 @@ class SomfyClient:
         """Set a supported alarm mode once."""
         await self._rest(protocol.set_security(site_id, level.value))
 
-    def _reserve_shutter_intent(
-        self, key: tuple[str, str], *, closed: bool
-    ) -> int:
-        self._media_sequence += 1
-        sequence = self._media_sequence
-        self._shutter_intent[key] = (sequence, closed)
+    async def set_shutter(self, site_id: str, device_id: str, *, closed: bool) -> bool:
+        """Move the shutter once and return whether Somfy confirmed the target state."""
+        key = (site_id, device_id)
         if closed:
-            self._closing.add(key)
+            self._closing[key] += 1
             if self._pending_capture is not None:
                 camera, capture = self._pending_capture
                 if camera == key:
                     capture.cancel()
-        return sequence
-
-    def _record_successful_shutter_command(
-        self, key: tuple[str, str], sequence: int, *, closed: bool
-    ) -> None:
-        if (
-            not closed
-            and self._shutter_intent.get(key) == (sequence, closed)
-        ):
-            self._closing.discard(key)
-
-    async def set_shutter(self, site_id: str, device_id: str, *, closed: bool) -> None:
-        """Move the physical privacy shutter once."""
-        key = (site_id, device_id)
-        sequence = self._reserve_shutter_intent(key, closed=closed)
-        async with self._media_lock:
-            await self._rest(
-                protocol.device_action(
-                    site_id, device_id, "shutter_close" if closed else "shutter_open"
+        try:
+            async with self._media_lock:
+                await self._rest(
+                    protocol.device_action(
+                        site_id, device_id, "shutter_close" if closed else "shutter_open"
+                    )
                 )
-            )
-            self._record_successful_shutter_command(
-                key, sequence, closed=closed
-            )
+                target = ShutterState.CLOSED if closed else ShutterState.OPEN
+                return await self.confirm_shutter(site_id, device_id, target)
+        finally:
+            if closed:
+                self._closing[key] -= 1
+                if not self._closing[key]:
+                    del self._closing[key]
 
     async def _camera(self, site_id: str, device_id: str) -> Device | None:
         raw = object_payload(await self._rest(protocol.get_device(site_id, device_id)))
