@@ -84,6 +84,59 @@ async def test_connectivity_timestamps(http, stored_token, online_at, offline_at
     assert inventory.devices["fixture-site", "fixture-device"].online is expected
 
 
+@pytest.mark.parametrize("has_session", [False, True])
+@pytest.mark.parametrize(
+    ("response", "error"),
+    [({"status": 403}, AuthenticationError), ({"payload": {}}, ProtocolError)],
+)
+async def test_failed_login_keeps_candidate_inactive(
+    http, stored_token, fresh_token, has_session, response, error
+):
+    http.post(OAUTH, payload=fresh_token)
+    http.get(SITE, **response)
+    if has_session:
+        http.get(SITE, payload={"items": []})
+
+    async with ClientSession() as session:
+        client = SomfyClient(session, stored_token if has_session else None)
+        with pytest.raises(error):
+            await client.login("fixture-user", "fixture-password")
+        if has_session:
+            assert not (await client.inventory()).sites
+        else:
+            with pytest.raises(AuthenticationError, match="session is missing"):
+                await client.inventory()
+
+    assert len(requests(http, "POST", OAUTH)) == 1
+    headers = [call.kwargs["headers"]["Authorization"] for call in requests(http, "GET", SITE)]
+    assert headers == ["Bearer fixture-rotated-access"] + ["Bearer fixture-access"] * has_session
+
+
+async def test_failed_save_is_retried_before_using_rotated_token(http, stored_token, fresh_token):
+    stored_token["expires_at"] = time.time() - 1
+    http.post(OAUTH, payload=fresh_token)
+    http.get(SITE, payload={"items": []}, repeat=2)
+    save_token = Mock(side_effect=[OSError("fixture save failure"), OSError, None])
+
+    async with ClientSession() as session:
+        client = SomfyClient(session, stored_token, save_token)
+        for _ in range(2):
+            with pytest.raises(OSError):
+                await client.inventory()
+            assert not requests(http, "GET", SITE)
+        await client.inventory()
+        await client.inventory()
+
+    assert len(requests(http, "POST", OAUTH)) == 1
+    assert [call.kwargs["headers"]["Authorization"] for call in requests(http, "GET", SITE)] == [
+        "Bearer fixture-rotated-access",
+        "Bearer fixture-rotated-access",
+    ]
+    assert save_token.call_count == 3
+    assert save_token.call_args_list == [save_token.call_args] * 3
+    assert save_token.call_args.args[0]["refresh_token"] == fresh_token["refresh_token"]
+
+
 async def test_simultaneous_rejections_refresh_once(http, stored_token, fresh_token):
     """Two reads rejected with the same old access token share one refresh."""
     exchange_saves = Mock()
@@ -462,7 +515,7 @@ async def test_refresh_rechecks_token_after_auth_lock(stored_token):
 
     exchange.side_effect = controlled_exchange
     client._transport.exchange = exchange
-    client._rest = AsyncMock(return_value=b'{"items":[]}')
+    client._transport.rest = AsyncMock(return_value=b'{"items":[]}')
     login = asyncio.create_task(client.login("fixture-user", "fixture-password"))
     await asyncio.wait_for(password_exchange_started.wait(), 2)
     refresh = asyncio.create_task(client._refresh(old, rejected=True))

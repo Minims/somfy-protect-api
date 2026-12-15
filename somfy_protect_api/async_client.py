@@ -201,6 +201,7 @@ class SomfyClient:
         self._transport = Transport(session, self._budget)
         self._token = Token.load(data) if data is not None else None
         self._save_token = save_token
+        self._pending_save: Token | None = None
         self._auth_lock = asyncio.Lock()
         self._refresh_task: asyncio.Task[Token] | None = None
         self._media_lock = asyncio.Lock()
@@ -241,18 +242,20 @@ class SomfyClient:
             self._check_open()
             async with self._auth_lock:
                 self._check_open()
+                self._persist_rotated_token()
                 token = await self._transport.exchange(
                     username=username,
                     password=password,
                     validate=self._check_open,
                 )
+                method, path, _ = protocol.list_sites()
+                items_payload(
+                    await self._transport.rest(token, method, path, validate=self._check_open)
+                )
                 self._check_open()
                 self._token = token
                 self._rejected_token = None
-                # Verify credentials against REST as well as OAuth.
-            items_payload(await self._rest(protocol.list_sites()))
-            assert self._token is not None
-            return self._token.store()
+                return token.store()
         finally:
             self._operations.discard(task)
 
@@ -262,6 +265,7 @@ class SomfyClient:
         self._token = None
         self._rejected_token = None
         self._save_token = None
+        self._pending_save = None
         current = asyncio.current_task()
         for task in tuple(self._operations):
             if task is not current:
@@ -279,6 +283,7 @@ class SomfyClient:
         self._check_open()
         if self._refresh_task is not None and not self._refresh_task.done():
             return await asyncio.shield(self._refresh_task)
+        self._persist_rotated_token()
         current = self._token
         if current is None:
             raise AuthenticationError("Somfy session is missing")
@@ -342,8 +347,14 @@ class SomfyClient:
             self._token = token
             self._rejected_token = None
             if self._save_token is not None:
-                self._save_token(token.store())
+                self._pending_save = token
+                self._persist_rotated_token()
             return token
+
+    def _persist_rotated_token(self) -> None:
+        if self._pending_save is not None and self._save_token is not None:
+            self._save_token(self._pending_save.store())
+            self._pending_save = None
 
     async def _rest(
         self,

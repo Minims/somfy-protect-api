@@ -43,6 +43,28 @@ def test_password_grant_uses_jwt_timeout_and_callback(transport):
     assert saved == [token]
 
 
+@pytest.mark.parametrize(
+    "credentials",
+    [
+        {},
+        {"username": "user"},
+        {"password": "password"},
+    ],
+)
+def test_password_grant_rejects_incomplete_credentials_before_request(
+    credentials, transport
+):
+    sso = SomfyProtectSso(**credentials)
+    wire = transport(sso)
+
+    with pytest.raises(
+        ValueError, match="A username and password are required"
+    ):
+        sso.request_token()
+
+    assert wire.requests == []
+
+
 @pytest.mark.parametrize("status", [401, 403])
 def test_auth_refusal_refreshes_once_and_shares_token(status, transport):
     sso = SomfyProtectSso(
@@ -220,3 +242,40 @@ def test_retry_policy_never_replays_commands():
     assert not retry.is_retry("PUT", 503)
     assert retry.is_retry("GET", 503)
     assert retry.read == 0 and retry.connect == 0
+
+
+def test_token_only_session_can_refresh_and_persist(transport):
+    saved = []
+    sso = SomfyProtectSso(
+        token={"access_token": "old", "refresh_token": "refresh"},
+        token_updater=saved.append,
+    )
+    wire = transport(sso, (200, FRESH))
+    assert sso.refresh_tokens()["access_token"] == "fresh"
+    assert len(wire.requests) == 1
+    assert parse_qs(wire.requests[0][0].body)["grant_type"] == ["refresh_token"]
+    assert len(saved) == 1
+
+
+@pytest.mark.parametrize(
+    "credentials",
+    [
+        {},
+        {
+            "username": "user",
+            "password": "password",
+            "allow_password_fallback": False,
+        },
+    ],
+)
+def test_refresh_policy_does_not_send_password_on_rejection(transport, credentials):
+    from oauthlib.oauth2 import InvalidGrantError
+
+    sso = SomfyProtectSso(
+        token={"access_token": "old", "refresh_token": "invalid"}, **credentials
+    )
+    wire = transport(sso, (400, {"error": "invalid_grant"}))
+    with pytest.raises(InvalidGrantError):
+        sso.refresh_tokens()
+    assert len(wire.requests) == 1
+    assert parse_qs(wire.requests[0][0].body)["grant_type"] == ["refresh_token"]
