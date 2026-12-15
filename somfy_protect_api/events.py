@@ -189,7 +189,9 @@ class EventStream:
             except (WSServerHandshakeError, ClientResponseError) as error:
                 if not recorded:
                     self._budget.record(error.status, error.headers or {})
-                if error.status in (401, 403):
+                if error.status == 403:
+                    raise _RejectedToken(refresh=False) from None
+                if error.status == 401:
                     if self._rejected is not None:
                         self._rejected(token)
                     raise _RejectedToken from None
@@ -265,8 +267,11 @@ class EventStream:
         ready: Callable[[], None],
         handle: Callable[[Event], None],
     ) -> None:
-        """Listen until cancelled using a session configured with event_redirect_trace.
+        """Listen using a session configured with event_redirect_trace.
 
+        Return normally if authorization fails or a second rapid token rejection
+        occurs. Start a new run after reauthentication or once the rejection
+        clears. To stop the listener, cancel and await its task.
         The caller owns the session. Both callbacks must be nonblocking.
         """
         if not any(
@@ -299,15 +304,15 @@ class EventStream:
                     return
                 except TokenChangedError:
                     continue
-                except _RejectedToken:
+                except _RejectedToken as error:
                     self._counts["token_rejections"] += 1
-                    if self._rejected is not None and token is not None:
+                    if error.refresh and self._rejected is not None and token is not None:
                         self._rejected(token)
                     if opened_at is not None and time.monotonic() - opened_at >= 30:
                         allow_rejection_refresh = True
                     if not allow_rejection_refresh:
                         return
-                    rejected = token
+                    rejected = token if error.refresh else None
                     allow_rejection_refresh = False
                 except RateLimitError:
                     self._counts["cooldown_waits"] += 1
@@ -332,3 +337,7 @@ class EventStream:
 
 class _RejectedToken(Exception):
     """The socket server rejected the credential used for this connection."""
+
+    def __init__(self, *, refresh: bool = True) -> None:
+        super().__init__()
+        self.refresh = refresh

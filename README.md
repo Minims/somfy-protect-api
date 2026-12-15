@@ -152,5 +152,15 @@ async with ClientSession(trace_configs=[event_redirect_trace()]) as events:
 
 Both callbacks are synchronous and must return quickly. Schedule reconciliation
 when the connection becomes ready and on relevant hints. The listener only
-exposes selected event types. Cancel and await the listener task before closing
-the client. This interface does not handle media signalling.
+exposes selected event types. This interface does not handle media signalling.
+
+To stop the listener, cancel and await its task before closing the client and
+the event session. `run()` can also return normally if account authorization
+fails or if another token rejection follows before a connection has lasted 30
+seconds. A WebSocket HTTP 403 stays local to the listener. It allows one retry
+with normal token authorization and does not force an OAuth exchange.
+
+Keep REST polling active when the listener exits. After reauthentication or
+once the WebSocket rejection has cleared, start a new task calling `run()` with
+the working client and an open, redirect-protected event session. Wait for the
+previous task to finish before starting another listener.

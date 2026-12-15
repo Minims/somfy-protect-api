@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock, call, patch
 import pytest
 from aiohttp import ClientConnectionError, ClientSession, WSMsgType, web
 from yarl import URL
-from somfy_protect_api import events
+from somfy_protect_api import _async_transport, events, protocol
 from somfy_protect_api._async_transport import (
     ProtocolError,
     RateLimitError,
@@ -131,6 +131,38 @@ async def test_real_handshake_preserves_token_rejection_with_raise_for_status(
     assert stream.diagnostics() == {}
     assert stream._budget.diagnostics()["requests"] == 1
     assert stream._budget.diagnostics()["status_codes"] == {str(status): 1}
+
+
+async def test_websocket_403_leaves_rest_token_usable(monkeypatch) -> None:
+    socket_tokens = []
+    rest_tokens = []
+    oauth_calls = []
+
+    async def handler(request):
+        if request.path == "/events":
+            socket_tokens.append(request.query["token"])
+            return web.Response(status=403)
+        if request.path == protocol.SITES_PATH:
+            rest_tokens.append(request.headers["Authorization"])
+            return web.json_response({"items": []})
+        oauth_calls.append(request.path)
+        return web.json_response({"error": "invalid_grant"}, status=400)
+
+    async with local_server(handler) as base_url:
+        monkeypatch.setattr(events, "_ENDPOINT", URL(f"{base_url}/events"))
+        monkeypatch.setattr(events, "_backoff", lambda *_: 0)
+        monkeypatch.setattr(_async_transport, "BASE_URL", base_url)
+        monkeypatch.setattr(_async_transport, "SOMFY_PROTECT_TOKEN", f"{base_url}/oauth")
+        async with ClientSession(trace_configs=[events.event_redirect_trace()]) as session:
+            client = SomfyClient(session, TOKEN.store())
+            stream = client.event_stream()
+            await asyncio.wait_for(stream.run(session, Mock(), Mock()), 2)
+            assert not (await client.inventory()).sites
+
+    assert socket_tokens == [TOKEN.access, TOKEN.access]
+    assert rest_tokens == [f"Bearer {TOKEN.access}"]
+    assert not oauth_calls
+    assert stream.diagnostics()["token_rejections"] == 2
 
 
 @pytest.mark.parametrize("status", [429, 503])
