@@ -87,7 +87,11 @@ async def test_connectivity_timestamps(http, stored_token, online_at, offline_at
 @pytest.mark.parametrize("has_session", [False, True])
 @pytest.mark.parametrize(
     ("response", "error"),
-    [({"status": 403}, AuthenticationError), ({"payload": {}}, ProtocolError)],
+    [
+        ({"status": 403}, AuthenticationError),
+        ({"payload": {}}, ProtocolError),
+        ({"payload": {"items": [SITE_PAYLOAD, {}]}}, ProtocolError),
+    ],
 )
 async def test_failed_login_keeps_candidate_inactive(
     http, stored_token, fresh_token, has_session, response, error
@@ -110,6 +114,29 @@ async def test_failed_login_keeps_candidate_inactive(
     assert len(requests(http, "POST", OAUTH)) == 1
     headers = [call.kwargs["headers"]["Authorization"] for call in requests(http, "GET", SITE)]
     assert headers == ["Bearer fixture-rotated-access"] + ["Bearer fixture-access"] * has_session
+
+
+@pytest.mark.parametrize("failure_at", [2, 3], ids=["response", "lifetime"])
+async def test_checkpoint_failure_preserves_rotation(http, stored_token, fresh_token, failure_at):
+    stored_token["expires_at"] = 0
+    http.post(OAUTH, payload=fresh_token)
+    http.get(SITE, payload={"items": []})
+    save_token = Mock()
+
+    def checkpoint():
+        if changed.call_count == failure_at:
+            raise OSError
+
+    changed = Mock(side_effect=checkpoint)
+
+    async with ClientSession() as session:
+        budget = RequestBudget(changed=changed)
+        client = SomfyClient(session, stored_token, save_token, budget=budget)
+        await client.inventory()
+
+    save_token.assert_called_once()
+    assert save_token.call_args.args[0]["refresh_token"] == fresh_token["refresh_token"]
+    assert len(requests(http, "POST", OAUTH)) == 1
 
 
 async def test_failed_save_is_retried_before_using_rotated_token(http, stored_token, fresh_token):

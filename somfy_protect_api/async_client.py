@@ -230,9 +230,10 @@ class SomfyClient:
                     validate=self._check_open,
                 )
                 method, path, _ = protocol.list_sites()
-                items_payload(
+                for site in items_payload(
                     await self._transport.rest(token, method, path, validate=self._check_open)
-                )
+                ):
+                    _identifier(site, "site_id")
                 self._check_open()
                 self._token = token
                 self._rejected_token = None
