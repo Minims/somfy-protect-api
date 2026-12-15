@@ -46,7 +46,8 @@ async def local_server(handler):
         await runner.cleanup()
 
 
-async def test_real_handshake_consumes_acknowledges_and_filters() -> None:
+@pytest.mark.parametrize("checkpoint_error", [None, OSError], ids=["normal", "checkpoint-error"])
+async def test_real_handshake_consumes_acknowledges_and_filters(checkpoint_error) -> None:
     acks = []
     ready = Mock()
     handle = Mock()
@@ -91,10 +92,16 @@ async def test_real_handshake_consumes_acknowledges_and_filters() -> None:
                 raise_for_status=True,
                 trace_configs=[events.event_redirect_trace()],
             ) as session:
-                budget = RequestBudget()
+                changed = Mock(side_effect=checkpoint_error)
+                budget = RequestBudget(changed=changed)
                 stream = events.EventStream(AsyncMock(return_value=TOKEN), budget)
-                async with await stream._connect(session, TOKEN) as socket:
+                connection = await stream._connect(session, TOKEN)
+                async with connection as socket:
                     await stream._consume(socket, ready, handle)
+                changed.assert_called_once()
+                assert socket.closed
+                assert connection._prepared is not None and connection._prepared.closed
+                assert not session.closed
 
     ready.assert_called_once()
     assert [ack["message_id"] for ack in acks] == [
