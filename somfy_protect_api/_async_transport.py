@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import math
 import random
 import time
@@ -203,7 +204,11 @@ class RequestBudget:
     def checkpoint(self) -> None:
         """Schedule a credential-free aggregate checkpoint."""
         if self._changed is not None:
-            self._changed()
+            try:
+                self._changed()
+            except Exception:
+                # A diagnostics failure must not discard a completed exchange or handshake.
+                logging.getLogger(__name__).warning("Somfy diagnostics checkpoint failed")
 
     def refresh_started(self, *, rejected: bool) -> None:
         """Count a refresh job by the reason selected by the token manager."""
