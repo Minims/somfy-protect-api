@@ -20,6 +20,9 @@ python -m pip install .
 Authentication is separate from the REST client. Constructing either object does
 not log in. Tokens stay in memory unless a cache path or persistence callback is supplied.
 The optional file cache uses atomic replacement and owner-only file permissions.
+For token-only sessions, omit the username and password and provide the saved token.
+Use `allow_password_fallback=False` to surface refresh failures directly even
+when the session has credentials for an explicit login.
 
 ```python
 import os
