@@ -1,4 +1,5 @@
 import json
+from importlib.util import find_spec
 
 import pytest
 from requests import Response
@@ -42,3 +43,9 @@ def transport():
         return adapter
 
     return attach
+
+
+if find_spec("aiohttp") and find_spec("aioresponses"):
+    pytest_plugins = ["tests.async_fixtures"]
+else:
+    collect_ignore_glob = ["test_async_*.py"]
