@@ -1,3 +1,9 @@
+### 0.3.0
+* Share REST request definitions across clients.
+* Support refresh-only OAuth sessions.
+* Add an optional aiohttp REST client with caller-owned token persistence.
+* Add an optional WebSocket listener for typed event hints.
+
 ### 0.1.8
 * Fox OAuth
 
