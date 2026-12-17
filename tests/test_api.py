@@ -324,3 +324,11 @@ def test_camera_helpers_use_site_and_device_ids(api):
         r.url == "https://api.myfox.io/v3/site/s/device/d/action"
         for r, _ in wire.requests
     )
+
+
+def test_device_route_encodes_each_identifier(api):
+    client, wire = api((200, DEVICE))
+    assert client.get_device("site/one", "camera?two").id == "d"
+    request, _ = wire.requests[0]
+    assert urlparse(request.url).path == "/v3/site/site%2Fone/device/camera%3Ftwo"
+    assert not urlparse(request.url).query

@@ -1,13 +1,14 @@
 # Somfy Protect API
 
-Synchronous Somfy Protect REST and authentication client, based on the implementation
+Somfy Protect REST and authentication client, based on the implementation
 in [SomfyProtect2MQTT](https://github.com/Minims/SomfyProtect2MQTT).
 
-Version **0.2.0** requires **Python 3.10 or newer** and changes the public API.
-It covers sites, devices, users, security levels, alarm commands, snapshots,
-scenarios, history, video events, siren tests and access commands.
-WebSocket events, WebRTC/HLS and native async support are outside this release.
-See [issue #13](https://github.com/Minims/somfy-protect-api/issues/13) for the broader goal.
+Version **0.3.0** requires **Python 3.10 or newer** and adds optional native async
+REST and WebSocket event hints. The REST API covers sites, devices, users,
+security levels, alarm commands, snapshots, scenarios, history, video events,
+siren tests and access commands.
+See [issue #13](https://github.com/Minims/somfy-protect-api/issues/13) for WebRTC/HLS
+and related work.
 
 ## Install from this checkout
 
@@ -20,6 +21,9 @@ python -m pip install .
 Authentication is separate from the REST client. Constructing either object does
 not log in. Tokens stay in memory unless a cache path or persistence callback is supplied.
 The optional file cache uses atomic replacement and owner-only file permissions.
+For token-only sessions, omit the username and password and provide the saved token.
+Use `allow_password_fallback=False` to surface refresh failures directly even
+when the session has credentials for an explicit login.
 
 ```python
 import os
@@ -109,3 +113,55 @@ python -m pytest
 ```
 
 Tests replace network I/O; no Somfy credentials or devices are required.
+
+## Optional async REST client
+
+Install with `python -m pip install 'somfy-protect-api[async]'`. Inside an async
+function, pass an application-owned aiohttp session, stored OAuth data and
+a synchronous callback that checkpoints each token rotation:
+
+```python
+from somfy_protect_api.async_client import SomfyClient
+
+client = SomfyClient(session, stored_token, save_token)
+try:
+    inventory = await client.inventory()
+finally:
+    client.close()
+```
+
+The caller closes the HTTP session. Use explicit login for initial sign-in.
+Refresh never falls back to a password grant. Share a RequestBudget across
+clients when they share a quota. Do not retry a dispatched control command.
+
+For offline testing, install `python -m pip install -e '.[async]' pytest pytest-asyncio aioresponses pytest-socket`
+and run
+`python -m pytest --disable-socket --allow-unix-socket --allow-hosts=127.0.0.1`.
+
+## WebSocket event hints
+
+Use a separate aiohttp session with redirect protection for the listener.
+Reuse the REST client's token and request budget. Inside an async function:
+
+```python
+from aiohttp import ClientSession
+from somfy_protect_api.events import event_redirect_trace
+
+async with ClientSession(trace_configs=[event_redirect_trace()]) as events:
+    await client.event_stream().run(events, on_ready, on_event)
+```
+
+Both callbacks are synchronous and must return quickly. Schedule reconciliation
+when the connection becomes ready and on relevant hints. The listener only
+exposes selected event types. This interface does not handle media signalling.
+
+To stop the listener, cancel and await its task before closing the client and
+the event session. `run()` can also return normally if account authorization
+fails or if another token rejection follows before a connection has lasted 30
+seconds. A WebSocket HTTP 403 stays local to the listener. It allows one retry
+with normal token authorization and does not force an OAuth exchange.
+
+Keep REST polling active when the listener exits. After reauthentication or
+once the WebSocket rejection has cleared, start a new task calling `run()` with
+the working client and an open, redirect-protected event session. Wait for the
+previous task to finish before starting another listener.

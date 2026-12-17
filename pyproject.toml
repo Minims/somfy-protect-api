@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "somfy-protect-api"
-version = "0.2.0"
+version = "0.3.0"
 description = "A Somfy Protect API library"
 authors = ["Minims <github@minims.fr>"]
 readme = "README.md"
@@ -15,9 +15,17 @@ oauthlib = ">=3.2.0,<5.0.0"
 aenum = ">=3.1.0,<4.0.0"
 certifi = ">=2021.10.8"
 urllib3 = ">=1.26,<3.0"
+aiohttp = {version = ">=3.12,<4.0", optional = true}
+yarl = {version = ">=1.13,<2.0", optional = true}
+
+[tool.poetry.extras]
+async = ["aiohttp", "yarl"]
 
 [tool.poetry.group.dev.dependencies]
 pytest = ">=7,<10"
+pytest-asyncio = ">=0.26,<2"
+aioresponses = ">=0.7.8,<1"
+pytest-socket = ">=0.7,<1"
 
 [tool.isort]
 profile = "black"

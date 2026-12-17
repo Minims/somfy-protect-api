@@ -8,7 +8,7 @@ packages = [
     "somfy_protect_api.api.devices",
 ]
 
-package_data = {"somfy_protect_api": ["certs/*.pem"]}
+package_data = {"somfy_protect_api": ["certs/*.pem", "py.typed", "ASYNC_NOTICE.md"]}
 
 install_requires = [
     "requests>=2.25.1,<3.0.0",
@@ -21,7 +21,7 @@ install_requires = [
 
 setup_kwargs = {
     "name": "somfy_protect_api",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "description": "Python3 API Client for Somfy Protect (Home Alarm)",
     "author": "Minims",
     "author_email": "github@minims.fr",
@@ -32,6 +32,7 @@ setup_kwargs = {
     "packages": packages,
     "package_data": package_data,
     "install_requires": install_requires,
+    "extras_require": {"async": ["aiohttp>=3.12,<4.0", "yarl>=1.13,<2.0"]},
     "python_requires": ">=3.10,<4.0",
 }
 

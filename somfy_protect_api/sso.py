@@ -70,14 +70,17 @@ class SomfyProtectSso:
 
     def __init__(
         self,
-        username: str,
-        password: str,
+        username: str | None = None,
+        password: str | None = None,
         token: Optional[Dict[str, Any]] = None,
         token_cache_path: str | None = None,
         token_updater: Optional[Callable[[Dict[str, Any]], None]] = None,
+        *,
+        allow_password_fallback: bool = True,
     ):
         self.username = username
         self.password = password
+        self.allow_password_fallback = allow_password_fallback
         self.token_cache_path = token_cache_path
         self._oauth_lock = threading.RLock()
         self.client_id = base64.b64decode(CLIENT_ID).decode("utf-8")
@@ -249,6 +252,8 @@ class SomfyProtectSso:
         return getattr(self._oauth, method)(url, **kwargs)
 
     def _request_token_locked(self) -> Dict[str, Any]:
+        if self.username is None or self.password is None:
+            raise ValueError("A username and password are required for an explicit password grant")
         LOGGER.info("Requesting Token")
         for attempt in range(2):
             self._wait_for_rate_limit_reset_locked()
@@ -312,7 +317,12 @@ class SomfyProtectSso:
             MissingTokenError,
             OAuth2Error,
         ) as e:
-            if self._has_active_rate_limit_locked():
+            if (
+                self._has_active_rate_limit_locked()
+                or not self.allow_password_fallback
+                or self.username is None
+                or self.password is None
+            ):
                 raise
             LOGGER.warning(
                 "Token refresh failed (%s), requesting a new token", type(e).__name__
