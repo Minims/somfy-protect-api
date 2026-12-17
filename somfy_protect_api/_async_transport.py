@@ -1,7 +1,7 @@
 """Async subset of the SomfyProtect2MQTT REST and SSO implementation.
 
-Derived from Minims/SomfyProtect2MQTT, GPL-3.0. See NOTICE.md
-for the upstream revision and the changes made for Home Assistant.
+Derived from Minims/SomfyProtect2MQTT, GPL-3.0. See ASYNC_NOTICE.md
+for the upstream revision and the client adaptation.
 """
 
 from __future__ import annotations

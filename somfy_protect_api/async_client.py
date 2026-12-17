@@ -30,6 +30,7 @@ from ._async_transport import (
 from ._async_transport import (
     RateLimitError as RateLimitError,
 )
+from .events import EventStream
 
 
 class _StringEnum(str, Enum):
@@ -213,6 +214,24 @@ class SomfyClient:
     def diagnostics(self) -> dict[str, int | dict[str, int]]:
         """Return anonymized aggregate request metrics."""
         return self._budget.diagnostics()
+
+    def event_stream(self) -> EventStream:
+        """Create a socket consumer sharing this account's token rotation."""
+        return EventStream(
+            self._authorize,
+            self._budget,
+            validate=self._validate_token,
+            rejected=self._reject_token,
+            track_operation=self._track_operation,
+            untrack_operation=self._untrack_operation,
+        )
+
+    def _track_operation(self, task: asyncio.Task[object]) -> None:
+        self._check_open()
+        self._operations.add(task)
+
+    def _untrack_operation(self, task: asyncio.Task[object]) -> None:
+        self._operations.discard(task)
 
     async def login(self, username: str, password: str) -> dict[str, str | float]:
         """Get a refreshable session without retaining the password."""

@@ -136,3 +136,31 @@ clients when they share a quota. Do not retry a dispatched control command.
 For offline testing, install `python -m pip install -e '.[async]' pytest pytest-asyncio aioresponses pytest-socket`
 and run
 `python -m pytest --disable-socket --allow-unix-socket --allow-hosts=127.0.0.1`.
+
+## WebSocket event hints
+
+Use a separate aiohttp session with redirect protection for the listener.
+Reuse the REST client's token and request budget. Inside an async function:
+
+```python
+from aiohttp import ClientSession
+from somfy_protect_api.events import event_redirect_trace
+
+async with ClientSession(trace_configs=[event_redirect_trace()]) as events:
+    await client.event_stream().run(events, on_ready, on_event)
+```
+
+Both callbacks are synchronous and must return quickly. Schedule reconciliation
+when the connection becomes ready and on relevant hints. The listener only
+exposes selected event types. This interface does not handle media signalling.
+
+To stop the listener, cancel and await its task before closing the client and
+the event session. `run()` can also return normally if account authorization
+fails or if another token rejection follows before a connection has lasted 30
+seconds. A WebSocket HTTP 403 stays local to the listener. It allows one retry
+with normal token authorization and does not force an OAuth exchange.
+
+Keep REST polling active when the listener exits. After reauthentication or
+once the WebSocket rejection has cleared, start a new task calling `run()` with
+the working client and an open, redirect-protected event session. Wait for the
+previous task to finish before starting another listener.
