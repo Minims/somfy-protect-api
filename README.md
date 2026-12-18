@@ -174,6 +174,11 @@ Install the `webrtc` extra for receive-only playback. Use a single
 and call `stop()` on unsubscribe. Call `EventStream.stop_video(site, device)`
 before requesting shutter closure and whenever the shutter is no longer
 confirmed open, including after a failed status refresh. Only one session per stream is supported.
+The viewer peer uses host candidates by default. For remote viewers, pass
+`Playback(viewer_ice_servers=[RTCIceServer(urls="stun:example.org")])`
+with your own aiortc STUN or TURN configuration. Somfy TURN credentials
+are reserved for the camera peer.
+
 Testing so far covers the Somfy One. Long-running playback remains experimental.
 
 The listener renews its connection after 30 minutes without application

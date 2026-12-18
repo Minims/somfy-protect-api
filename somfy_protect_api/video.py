@@ -40,6 +40,7 @@ class VideoSession:
         self.assigned_at = 0.0
         self.duration = 0.0
         self.revoked = False
+        self.retiring = False
         self.started = False
         self.assigned = asyncio.Event()
 
@@ -66,6 +67,8 @@ class VideoSession:
             return
         if expires > datetime.now(timezone.utc):
             self._turn_cache[self.site] = (expires, config.copy())
+            return True
+        return False
 
     def revoke(self):
         self.revoked = True
@@ -84,6 +87,7 @@ class VideoSession:
             self.socket = await self._reconnect(self)
             if stopped.is_set() or self.closed.is_set():
                 return
+            self.retiring = False
             self.started = False
             self.request = uuid4().hex.upper()
             if not await ready(self.site, self.device):
@@ -157,8 +161,10 @@ class VideoSession:
         elif self.queue.full():
             self.revoke()
         elif kind in ("offer", "candidate", "turn.config", "keep_alive"):
-            if kind == "turn.config" and not self.closed.is_set():
-                self._remember_turn(data.get("turn"))
+            if kind == "turn.config" and (
+                self.closed.is_set() or not self._remember_turn(data.get("turn"))
+            ):
+                return
             self.queue.put_nowait((kind, data))
 
     async def answer(self, sdp):

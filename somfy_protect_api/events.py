@@ -193,8 +193,11 @@ class EventStream:
             try:
                 await asyncio.wait_for(video.assigned.wait(), 4)
             except asyncio.TimeoutError:
-                return
-        if video.session and not video.remote_ended and self._socket is video.socket:
+                if self._socket is video.socket and not video.session:
+                    await self._rotate(video.socket)
+        if video.session and not video.remote_ended and (
+            self._socket is video.socket or video.retiring
+        ):
             try:
                 await asyncio.wait_for(video.control("hang_up"), 2)
             except (ClientError, OSError, asyncio.TimeoutError):
@@ -211,6 +214,8 @@ class EventStream:
         ):
             raise RuntimeError("Reconnect unavailable")
         await self._rotate(video.socket)
+        if video.session:
+            raise RuntimeError("Session assigned during reconnect")
         await asyncio.wait_for(self._connected.wait(), _READY_TIMEOUT)
         if self._socket is None or video.session or self._budget.cooldown > 0:
             raise RuntimeError("Reconnect unavailable")
@@ -231,13 +236,15 @@ class EventStream:
     async def _rotate(self, socket):
         self._rotating = True
         self._rotation_socket = socket
+        if self._video and self._video.socket is socket:
+            self._video.retiring = True
         self._socket = None
         self._connected.clear()
         try:
             await asyncio.wait_for(socket.close(), 5)
-        except asyncio.TimeoutError:
+        except (ClientError, OSError, asyncio.TimeoutError):
             # The listener owns reconnect and signals when the new socket is ready.
-            self._counts["close_timeouts"] += 1
+            self._counts["close_errors"] += 1
 
     def _mark_ready(self, socket):
         self._socket = socket
@@ -354,7 +361,7 @@ class EventStream:
             if kind == _REJECTED:
                 raise _RejectedToken
             if kind == _READY:
-                if not connected:
+                if not connected and socket is not self._rotation_socket:
                     connected = True
                     self._counts["ready"] += 1
                     self._mark_ready(socket)
@@ -373,9 +380,12 @@ class EventStream:
             if (
                 not duplicate
                 and not privacy
-                and self._socket is socket
                 and self._video
                 and self._video.socket is socket
+                and (
+                    self._socket is socket
+                    or (self._video.retiring and kind == "video.webrtc.session")
+                )
             ):
                 self._video.receive(data)
             try:
@@ -390,7 +400,7 @@ class EventStream:
                     self._video.revoke()
                 raise
             self._counts["acknowledged"] += 1
-            if not connected:
+            if not connected and socket is not self._rotation_socket:
                 connected = True
                 self._mark_ready(socket)
                 ready()

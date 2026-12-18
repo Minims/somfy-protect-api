@@ -80,10 +80,10 @@ def test_turn_scope_expiry_and_ownership():
     frame = {"key": "video.webrtc.turn.config", "session_id": "ours"}
     for expiry in ("bad", "2000-01-01T00:00:00.000Z"):
         v.receive(dict(frame, turn=dict(config, expires_at=expiry)))
-        assert not cache
+        assert not cache and v.queue.empty()
     config["expires_at"] = "2099-01-01T00:00:00.000Z"
     v.receive(dict(frame, session_id="other", turn=config))
-    assert not cache
+    assert not cache and v.queue.empty()
     v.receive(dict(frame, turn=config))
     assert VideoSession(None, "other", "camera", turn_cache=cache).cached_turn() is None
     assert VideoSession(None, "site", "camera", turn_cache=cache).cached_turn() == config

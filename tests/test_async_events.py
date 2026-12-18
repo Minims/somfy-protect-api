@@ -377,3 +377,33 @@ async def test_failed_hang_up_preserves_cancellation(error):
             raise asyncio.CancelledError
     assert stream._video is None
     assert stream.diagnostics()["hang_up_errors"] == 1
+
+
+@pytest.mark.parametrize("late", [True, False])
+async def test_retiring_request_cannot_leak_into_next_call(late):
+    stream = events.EventStream(AsyncMock(), RequestBudget())
+    frame = {"key": "video.webrtc.session", "message_id": 1, "session_id": "ours"}
+    old = stream._socket = Socket(frame)
+    fresh = AsyncMock()
+
+    async def close():
+        assert stream._video is video and stream._socket is None
+        if late:
+            await stream._consume(old, Mock(), Mock())
+        stream._mark_ready(fresh)
+
+    old.close = AsyncMock(side_effect=close)
+    async with stream.video("site", "camera") as video:
+        frame["request_session_id"] = video.request
+        video.assigned.wait = AsyncMock(side_effect=asyncio.TimeoutError)
+        if late:
+            with pytest.raises(RuntimeError, match="assigned during reconnect"):
+                await video.start(AsyncMock(), asyncio.Event())
+        else:
+            await video.control("start")
+    old.close.assert_awaited_once()
+    fresh.send_json.assert_not_awaited()
+    assert stream._socket is fresh and stream._video is None
+    if late:
+        assert old.send_json.await_args.args[0]["key"] == "video.webrtc.hang_up"
+        assert old.send_json.await_args.args[0]["session_id"] == "ours"

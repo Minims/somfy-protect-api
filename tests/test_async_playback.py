@@ -505,3 +505,60 @@ async def test_ice_completion_before_and_after_offer(stream, monkeypatch, value)
         await player.candidate("", None, None)
         for peer in (camera, viewer):
             assert [c.args for c in peer.addIceCandidate.await_args_list] == [(None,), (None,)]
+
+
+async def test_viewer_candidate_order_and_directions(monkeypatch):
+    playback = pytest.importorskip("somfy_protect_api.playback")
+    relay = playback.RTCIceServer(urls="turn:example.invalid")
+    player = playback.Playback(viewer_ice_servers=[relay])
+    viewer = Peer()
+    factory = Mock(return_value=viewer)
+    monkeypatch.setattr(playback, "RTCPeerConnection", factory)
+    video, audio = Mock(kind="video"), Mock(kind="audio")
+    audio.sender.track = None
+    viewer.getTransceivers = lambda: [video, audio]
+    blocked, resume = asyncio.Event(), asyncio.Event()
+    order = []
+
+    async def add(candidate):
+        order.append(candidate.port if candidate else None)
+        if len(order) == 1:
+            blocked.set()
+            await resume.wait()
+            raise ValueError
+
+    viewer.addIceCandidate = add
+    for port in (5001, 5002):
+        await player.candidate(f"1 1 UDP 1 127.0.0.1 {port} typ host", "0", 0)
+    answer = asyncio.create_task(player._answer_viewer(Peer(), "", Mock()))
+    await asyncio.wait_for(blocked.wait(), 1)
+    end = asyncio.create_task(player.candidate("", None, None))
+    await asyncio.sleep(0)
+    resume.set()
+    await asyncio.gather(answer, end)
+    assert order == [5001, 5002, None]
+    assert (video.direction, audio.direction) == ("sendonly", "inactive")
+    assert factory.call_args.args[0].iceServers == [relay]
+
+
+async def test_bad_camera_candidates_do_not_abort_negotiation(stream, monkeypatch):
+    playback = pytest.importorskip("somfy_protect_api.playback")
+    camera, viewer = Peer(), Peer()
+    camera.addIceCandidate = AsyncMock(side_effect=[ValueError, None])
+    monkeypatch.setattr(playback, "RTCPeerConnection", Mock(side_effect=[camera, viewer]))
+    async with stream.video("site", "device") as video:
+        video.start = AsyncMock()
+
+        async def messages():
+            candidate = {"sdp": "1 1 UDP 1 127.0.0.1 5001 typ host"}
+            yield "candidate", candidate
+            yield "candidate", {"sdp": "invalid", "sdpMid": "0"}
+            yield "candidate", dict(candidate, sdpMid="0")
+            yield "offer", ""
+            yield "candidate", {"sdp": 1, "sdpMid": "0"}
+            yield "candidate", None
+
+        video.messages = messages
+        await playback.Playback()._play(video, AsyncMock(return_value=True), "", Mock())
+        assert camera.addIceCandidate.await_count == 2
+        camera.addIceCandidate.assert_awaited_with(None)

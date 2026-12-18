@@ -5,7 +5,7 @@ by Minims and contributors, GPL-3.0. See ASYNC_NOTICE.md.
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 
 from aiortc import (
     MediaStreamTrack,
@@ -57,12 +57,25 @@ async def _discard(track):
 
 
 def _candidate(sdp, mid, index):
-    if not sdp:
+    if sdp is None or sdp == "":
         return None
-    candidate = candidate_from_sdp(sdp.removeprefix("candidate:"))
+    if not isinstance(sdp, str) or (mid is None and index is None):
+        raise ValueError("Invalid ICE candidate")
+    try:
+        candidate = candidate_from_sdp(sdp.removeprefix("candidate:"))
+    except (AssertionError, IndexError, ValueError):
+        raise ValueError("Invalid ICE candidate") from None
     candidate.sdpMid = mid
     candidate.sdpMLineIndex = index
     return candidate
+
+
+async def _add_candidate(peer, candidate):
+    try:
+        await peer.addIceCandidate(candidate)
+    except (ValueError, TypeError):
+        # A bad trickled candidate does not invalidate the other paths.
+        return
 
 
 def _server(config):
@@ -76,7 +89,10 @@ def _server(config):
 class Playback:
     """Own both peers for a single viewer. Never send media to the camera."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, viewer_ice_servers: Sequence[RTCIceServer] = ()) -> None:
+        self._viewer_servers = list(viewer_ice_servers)
+        self._ice_lock = asyncio.Lock()
+        self._viewer_ready = False
         self._camera_ended = asyncio.Event()
         self._camera = None
         self._tracks = {}
@@ -94,11 +110,17 @@ class Playback:
     async def candidate(self, sdp: str, mid: str | None, index: int | None) -> None:
         if self._stopped.is_set():
             return
-        candidate = _candidate(sdp, mid, index)
-        if self._viewer and self._viewer.remoteDescription:
-            await self._viewer.addIceCandidate(candidate)
-        elif len(self._pending) < 64:
-            self._pending.append(candidate)
+        try:
+            candidate = _candidate(sdp, mid, index)
+        except ValueError:
+            return
+        async with self._ice_lock:
+            if self._stopped.is_set():
+                return
+            if self._viewer_ready:
+                await _add_candidate(self._viewer, candidate)
+            elif len(self._pending) < 64:
+                self._pending.append(candidate)
 
     async def run(
         self,
@@ -204,13 +226,16 @@ class Playback:
                 if value is None:
                     candidate = None
                 elif isinstance(value, dict) and "sdp" in value:
-                    candidate = _candidate(
-                        value["sdp"], value.get("sdpMid"), value.get("sdpMLineIndex")
-                    )
+                    try:
+                        candidate = _candidate(
+                            value["sdp"], value.get("sdpMid"), value.get("sdpMLineIndex")
+                        )
+                    except ValueError:
+                        continue
                 else:
                     continue
                 if camera:
-                    await camera.addIceCandidate(candidate)
+                    await _add_candidate(camera, candidate)
                 elif len(pending) < 64:
                     pending.append(candidate)
             elif kind == "offer" and camera is None:
@@ -228,7 +253,7 @@ class Playback:
                 for transceiver in camera.getTransceivers():
                     transceiver.direction = "recvonly"
                 for candidate in pending:
-                    await camera.addIceCandidate(candidate)
+                    await _add_candidate(camera, candidate)
                 local = await camera.createAnswer()
                 local.sdp = local.sdp.replace("a=setup:active", "a=setup:passive")
                 await camera.setLocalDescription(local)
@@ -244,7 +269,9 @@ class Playback:
 
     async def _answer_viewer(self, camera, offer, answer) -> None:
 
-        viewer = self._viewer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        viewer = self._viewer = RTCPeerConnection(
+            RTCConfiguration(iceServers=self._viewer_servers)
+        )
         self._watch(viewer)
         await viewer.setRemoteDescription(
             RTCSessionDescription(sdp=offer, type="offer")
@@ -256,9 +283,13 @@ class Playback:
                 relay = self._tracks[track.kind] = _ViewerTrack(track.kind)
                 viewer.addTrack(relay)
         self._relay(camera)
-        for candidate in self._pending:
-            await viewer.addIceCandidate(candidate)
-        self._pending.clear()
+        for transceiver in viewer.getTransceivers():
+            transceiver.direction = "sendonly" if transceiver.sender.track else "inactive"
+        async with self._ice_lock:
+            for candidate in self._pending:
+                await _add_candidate(viewer, candidate)
+            self._pending.clear()
+            self._viewer_ready = True
         await viewer.setLocalDescription(await viewer.createAnswer())
         answer(viewer.localDescription.sdp)
 
