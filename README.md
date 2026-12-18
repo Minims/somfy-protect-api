@@ -153,7 +153,7 @@ async with ClientSession(trace_configs=[event_redirect_trace()]) as events:
 
 Both callbacks are synchronous and must return quickly. Schedule reconciliation
 when the connection becomes ready and on relevant hints. The listener only
-exposes selected event types. This interface does not handle media signalling.
+exposes selected event types. The event callback does not expose media payloads.
 
 To stop the listener, cancel and await its task before closing the client and
 the event session. `run()` can also return normally if account authorization
@@ -165,3 +165,23 @@ Keep REST polling active when the listener exits. After reauthentication or
 once the WebSocket rejection has cleared, start a new task calling `run()` with
 the working client and an open, redirect-protected event session. Wait for the
 previous task to finish before starting another listener.
+
+## Experimental WebRTC playback
+
+Install the `webrtc` extra for receive-only playback. Use a single
+`Playback` per viewer with the existing authenticated event stream and
+`SomfyClient.video_ready`. Forward browser ICE candidates to `candidate()`
+and call `stop()` on unsubscribe. Call `EventStream.stop_video(site, device)`
+before requesting shutter closure. Only one session per stream is supported.
+Testing so far covers the Somfy One. Long-running playback remains experimental.
+
+The listener renews its connection after 30 minutes without application
+messages, deferring renewal during playback and provider cooldowns.
+If no session is assigned within four seconds, playback reconnects once,
+checks the camera again and uses a new request ID. An assigned session
+never triggers this retry, even if its media offer is delayed.
+
+After a matching remote hang-up, a connected viewer can keep the same
+browser peer while the camera reconnects. Playback rechecks privacy before
+each start. Recovery delays are 1, 2 and 5 seconds, with a fresh budget
+after 60 seconds from Somfy session assignment to hang-up. Media can pause during the changeover.

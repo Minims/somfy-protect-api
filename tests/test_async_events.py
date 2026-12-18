@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 from aiohttp import ClientSession, WSMsgType
+
 from somfy_protect_api import events
 from somfy_protect_api._async_transport import (
     ProtocolError,
@@ -90,9 +91,7 @@ async def test_reconnect_reconciles_and_forces_at_most_one_refresh(monkeypatch) 
         stream, "_connect", AsyncMock(side_effect=sockets)
     )
     sleep = AsyncMock()
-    monkeypatch.setattr(
-        events, "asyncio", SimpleNamespace(sleep=sleep, TimeoutError=asyncio.TimeoutError)
-    )
+    monkeypatch.setattr(events, "sleep", sleep)
     monkeypatch.setattr(events, "_backoff", lambda attempt, base, cap: 2**attempt)
     ready = Mock()
     await stream.run(Socket(), ready, Mock())
@@ -107,9 +106,7 @@ async def test_socket_waits_for_shared_rate_limit(monkeypatch) -> None:
     authorize = AsyncMock()
     session = Socket()
     sleep = AsyncMock(side_effect=asyncio.CancelledError)
-    monkeypatch.setattr(
-        events, "asyncio", SimpleNamespace(sleep=sleep, TimeoutError=asyncio.TimeoutError)
-    )
+    monkeypatch.setattr(events, "sleep", sleep)
     with pytest.raises(asyncio.CancelledError):
         await events.EventStream(authorize, budget).run(session, Mock(), Mock())
     assert sleep.await_args.args[0] > 115
@@ -141,3 +138,184 @@ async def test_listener_validates_real_aiohttp_session() -> None:
         with pytest.raises(asyncio.CancelledError):
             await listener
     authorize.assert_not_called()
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+async def test_silent_video_reconnects_once(monkeypatch, allowed):
+    stream = events.EventStream(AsyncMock(), RequestBudget())
+    old = stream._socket = AsyncMock()
+    new = AsyncMock()
+
+    async def connected():
+        stream._socket = new
+        stream._connected.set()
+
+    old.close.side_effect = connected
+    async with stream.video("site", "camera") as video:
+        first = video.request
+        monkeypatch.setattr(video.assigned, "wait", AsyncMock(side_effect=asyncio.TimeoutError))
+        ready = AsyncMock(return_value=allowed)
+        if allowed:
+            await video.start(ready, asyncio.Event())
+        else:
+            with pytest.raises(RuntimeError):
+                await video.start(ready, asyncio.Event())
+        ready.assert_awaited_once_with("site", "camera")
+        assert video.request != first
+        old.close.assert_awaited_once()
+        old.send_json.assert_awaited_once()
+        assert new.send_json.await_count == int(allowed)
+        video.receive(
+            {"key": "video.webrtc.session", "request_session_id": first, "session_id": "late"}
+        )
+        assert not video.session
+        with pytest.raises(RuntimeError):
+            async with stream.video("site", "camera"):
+                pytest.fail("concurrent start")
+    assert stream._video is None
+
+
+async def test_no_reconnect_during_cooldown():
+    budget = RequestBudget()
+    stream = events.EventStream(AsyncMock(), budget)
+    socket = stream._socket = AsyncMock()
+    async with stream.video("site", "camera") as video:
+        budget.deadline = events.time.time() + 120
+        with pytest.raises(RuntimeError):
+            await stream._reconnect(video)
+        socket.close.assert_not_awaited()
+
+
+async def test_video_reconnect_through_event_listener(monkeypatch):
+    """The listener must keep the reservation alive across the intentional close."""
+
+    class LiveSocket(Socket):
+        def __init__(self):
+            super().__init__()
+            self.done = asyncio.Event()
+
+        async def close(self):
+            self.done.set()
+
+        async def __aiter__(self):
+            yield SimpleNamespace(type=WSMsgType.TEXT, data="websocket.connection.ready")
+            await self.done.wait()
+
+    old, new = LiveSocket(), LiveSocket()
+    stream = events.EventStream(AsyncMock(), RequestBudget())
+    monkeypatch.setattr(stream, "_connect", AsyncMock(side_effect=[old, new]))
+    monkeypatch.setattr(events, "_backoff", lambda *args: 0)
+    connected = asyncio.Event()
+    listener = asyncio.create_task(stream.run(Socket(), connected.set, Mock()))
+    try:
+        await asyncio.wait_for(connected.wait(), 1)
+        async with stream.video("site", "camera") as video:
+            monkeypatch.setattr(video.assigned, "wait", AsyncMock(side_effect=asyncio.TimeoutError))
+            await asyncio.wait_for(video.start(AsyncMock(return_value=True), asyncio.Event()), 1)
+            assert old.closed and not video.closed.is_set()
+            assert stream._socket is new and video.socket is new
+            new.send_json.assert_awaited_once()
+    finally:
+        listener.cancel()
+        await asyncio.gather(listener, return_exceptions=True)
+    assert new.closed and stream._socket is None
+
+
+async def test_cancel_pending_start_does_not_retry():
+    stream = events.EventStream(AsyncMock(), RequestBudget())
+    socket = stream._socket = AsyncMock()
+    async with stream.video("site", "camera") as video:
+        started = asyncio.Event()
+        socket.send_json.side_effect = lambda data: started.set()
+        task = asyncio.create_task(video.start(AsyncMock(), asyncio.Event()))
+        await asyncio.wait_for(started.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        socket.close.assert_not_awaited()
+        socket.send_json.assert_awaited_once()
+    assert stream._video is None
+
+
+async def test_idle_socket_rotates_and_viewer_waits():
+    stream = events.EventStream(AsyncMock(), RequestBudget())
+    old, new = AsyncMock(), AsyncMock()
+    stream._mark_ready(old)
+    stream._last_message = events.time.monotonic() - 1801
+    await stream._watch_idle(old)
+    old.close.assert_awaited_once()
+    assert stream._socket is None and not stream._connected.is_set()
+
+    async def open_viewer():
+        async with stream.video("site", "camera") as video:
+            assert video.socket is new
+
+    viewer = asyncio.create_task(open_viewer())
+    await asyncio.sleep(0)
+    assert not viewer.done()
+    stream._mark_ready(new)
+    await asyncio.wait_for(viewer, 1)
+
+
+@pytest.mark.parametrize("reason", ["active", "cooldown", "recent"])
+async def test_idle_watch_preserves_socket(reason):
+    budget = RequestBudget()
+    stream = events.EventStream(AsyncMock(), budget)
+    socket = AsyncMock()
+    stream._mark_ready(socket)
+    stream._last_message = events.time.monotonic() - 1801
+    if reason == "active":
+        stream._video = Mock()
+    elif reason == "cooldown":
+        budget.deadline = events.time.time() + 120
+    else:
+        await stream._consume(Socket("websocket.connection.ready"), Mock(), Mock())
+    watcher = asyncio.create_task(stream._watch_idle(socket))
+    await asyncio.sleep(0)
+    watcher.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await watcher
+    socket.close.assert_not_awaited()
+
+
+async def test_stop_during_idle_rotation():
+    stream = events.EventStream(AsyncMock(), RequestBudget())
+    stream._rotating = True
+    stopped = asyncio.Event()
+
+    async def open_viewer():
+        async with stream.video("site", "camera", stopped):
+            pytest.fail("stopped viewer acquired a session")
+
+    viewer = asyncio.create_task(open_viewer())
+    await asyncio.sleep(0)
+    stopped.set()
+    with pytest.raises(RuntimeError, match="Viewer left"):
+        await asyncio.wait_for(viewer, 1)
+    assert stream._video is None
+
+
+async def test_late_assignment_after_blocked_ack():
+    stream = events.EventStream(AsyncMock(), RequestBudget())
+    frame = {"key": "video.webrtc.session", "message_id": 1, "session_id": "late"}
+    socket = stream._socket = Socket("websocket.connection.ready", frame)
+    paused, resume = asyncio.Event(), asyncio.Event()
+
+    async def ack(data):
+        paused.set()
+        await resume.wait()
+
+    socket.send_json.side_effect = ack
+    async with stream.video("site", "camera") as video:
+        frame["request_session_id"] = video.request
+        consumer = asyncio.create_task(stream._consume(socket, Mock(), Mock()))
+        await asyncio.wait_for(paused.wait(), 1)
+
+        async def close():
+            resume.set()
+            await consumer
+            stream._mark_ready(AsyncMock())
+
+        socket.close = close
+        await stream._reconnect(video)
+        assert video.session is None
