@@ -184,13 +184,7 @@ Testing so far covers the Somfy One. Long-running playback remains experimental.
 
 The listener renews its connection after 30 minutes without application
 messages, deferring renewal during playback and provider cooldowns.
-If no session is assigned within four seconds, playback reconnects once,
-checks the camera again and uses a new request ID. An assigned session
-never triggers this retry, even if its media offer is delayed. Each attempt
-has 25 seconds to connect both peers and relay its first video frame (or
-first audio frame for an audio-only viewer).
-
-After a matching remote hang-up, a connected viewer can keep the same
-browser peer while the camera reconnects. Playback rechecks privacy before
-each start. Recovery delays are 1, 2 and 5 seconds, with a fresh budget
-after 60 seconds from Somfy session assignment to hang-up. Media can pause during the changeover.
+The video call uses the current event connection and makes one start request.
+Both peers must connect and relay the first video frame (or the first audio
+frame for an audio-only viewer) within 25 seconds. If the camera hangs up
+or the connection drops, playback ends and the viewer can start a new call.

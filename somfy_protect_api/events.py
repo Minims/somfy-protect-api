@@ -39,7 +39,6 @@ from .video import VideoSession, finish_cleanup
 _ACK_TIMEOUT = 2
 _ACK_QUEUE_SIZE = 64
 _ASSIGNMENT_GRACE = 4
-_READY_TIMEOUT = 16  # Five seconds for close and ten for the new handshake.
 _IDLE_SECONDS = 30 * 60
 _ENDPOINT = URL("wss://websocket.myfox.io/events/websocket")
 _READY = "websocket.connection.ready"
@@ -129,149 +128,75 @@ class EventStream:
         self._seen: deque[str | int] = deque(maxlen=256)
         self._counts: Counter[str] = Counter()
 
-        self._connected = asyncio.Event()
-        self._ack_backlogged = False
         self._turn_cache = {}
-        self._rotation_socket = None
         self._last_message = 0.0
-        self._rotating = False
         self._socket = None
+        self._ready = False
         self._video = None
 
     def stop_video(self, site: str, device: str) -> None:
         """Revoke playback immediately when a shutter close is requested."""
         video = self._video
         if video and (video.site, video.device) == (site, device):
-            video.revoke()
+            video.closed.set()
 
     @asynccontextmanager
     async def video(self, site, device, stopped=None):
-        if self._video is not None or self._ack_backlogged or self._budget.cooldown > 0:
+        if (
+            self._video is not None
+            or not self._ready
+            or self._budget.cooldown > 0
+            or (stopped is not None and stopped.is_set())
+        ):
             raise RuntimeError("Video unavailable")
-        # Reserve before waiting so stop_video can revoke a pending start.
         video = self._video = VideoSession(
-            self._socket, site, device, self._reconnect, self._budget, self._turn_cache
+            self._socket, site, device, budget=self._budget, turn_cache=self._turn_cache
         )
         try:
-            if self._rotating:
-                waits = [
-                    asyncio.create_task(self._connected.wait()),
-                    asyncio.create_task(video.closed.wait()),
-                ]
-                if stopped is not None:
-                    waits.append(asyncio.create_task(stopped.wait()))
-                try:
-                    await asyncio.wait(
-                        waits, timeout=_READY_TIMEOUT, return_when=asyncio.FIRST_COMPLETED
-                    )
-                finally:
-                    for task in waits:
-                        task.cancel()
-                    await asyncio.gather(*waits, return_exceptions=True)
-            if stopped is not None and stopped.is_set():
-                raise RuntimeError("Viewer left")
-            if (
-                video.closed.is_set()
-                or self._socket is None
-                or self._ack_backlogged
-                or self._budget.cooldown > 0
-            ):
-                raise RuntimeError("Video unavailable")
-            video.socket = self._socket
             yield video
         finally:
-            video = self._video
             video.closed.set()
             try:
                 await finish_cleanup(self._finish_video(video))
             finally:
                 self._video = None
 
-    def renew_video(self, video):
-        """Keep the reservation while replacing only a server-ended call."""
-        if (
-            self._video is not video
-            or not video.remote_ended
-            or video.revoked
-            or self._socket is not video.socket
-            or self._budget.cooldown > 0
-        ):
-            raise RuntimeError("Video unavailable")
-        self._video = VideoSession(
-            video.socket, video.site, video.device, self._reconnect, self._budget, self._turn_cache
-        )
-        return self._video
-
     async def _finish_video(self, video: VideoSession) -> None:
-        # Retain the reservation while Somfy can still assign the cancelled start.
-        grace = _ASSIGNMENT_GRACE
-        while video.started and not video.session and self._socket is video.socket:
+        # Keep ownership briefly for a start that reached Somfy before cancellation.
+        if video.started and not video.session and self._socket is video.socket:
             try:
-                await asyncio.wait_for(video.assigned.wait(), grace)
-                break
+                await asyncio.wait_for(video.assigned.wait(), _ASSIGNMENT_GRACE)
             except asyncio.TimeoutError:
-                if await self._rotate(video.socket, video):
-                    return
-                grace = self._budget.cooldown
+                return
         if video.session and not video.remote_ended and self._socket is video.socket:
             try:
                 await asyncio.wait_for(video.control("hang_up"), 2)
             except (ClientError, OSError, asyncio.TimeoutError):
                 self._counts["hang_up_errors"] += 1
 
-    async def _reconnect(self, video):
-        """Keep the reservation until the existing listener has a fresh socket."""
-        if video.closed.is_set():
-            raise RuntimeError("Reconnect unavailable")
-        if not await self._rotate(video.socket, video):
-            if video.session:
-                raise RuntimeError("Session assigned during reconnect")
-            raise RuntimeError("Reconnect unavailable")
-        await asyncio.wait_for(self._connected.wait(), _READY_TIMEOUT)
-        if self._socket is None or video.session or self._budget.cooldown > 0:
-            raise RuntimeError("Reconnect unavailable")
-        return self._socket
+    def _disconnect(self, socket) -> None:
+        if self._socket is socket:
+            self._socket = None
+            self._ready = False
+            if self._video and self._video.socket is socket:
+                self._video.closed.set()
+                self._video.assigned.set()  # Wake cleanup waiting for an assignment.
 
     async def _watch_idle(self, socket):
-        """Rotate quiet event sockets via the regular reconnect and budget gates."""
-        while True:
+        """Renew a quiet transport, even if it never became ready."""
+        while self._socket is socket:
             remaining = _IDLE_SECONDS - (time.monotonic() - self._last_message)
             if remaining > 0:
                 await asyncio.sleep(remaining)
             elif self._video is not None or self._budget.cooldown > 0:
                 await asyncio.sleep(max(15, self._budget.cooldown))
-            elif await self._rotate(socket) or self._socket is not socket:
+            else:
+                self._disconnect(socket)
+                try:
+                    await asyncio.wait_for(socket.close(), 5)
+                except (ClientError, OSError, asyncio.TimeoutError):
+                    self._counts["close_errors"] += 1
                 return
-
-    async def _rotate(self, socket, video: VideoSession | None = None) -> bool:
-        async def close() -> bool:
-            # Recheck in the close task. An assignment read in the meantime
-            # belongs to the still-open socket and cleanup will hang it up there.
-            if (
-                self._socket is not socket
-                or self._budget.cooldown > 0
-                or self._video is not video
-                or (video is not None and video.session)
-            ):
-                return False
-            self._rotating = True
-            self._rotation_socket = socket
-            self._socket = None
-            self._connected.clear()
-            await socket.close()
-            return True
-
-        try:
-            return await asyncio.wait_for(close(), 5)
-        except (ClientError, OSError, asyncio.TimeoutError):
-            # The listener owns reconnect and signals when the new socket is ready.
-            self._counts["close_errors"] += 1
-            return True
-
-    def _mark_ready(self, socket):
-        self._socket = socket
-        self._rotating = False
-        self._connected.set()
 
     def diagnostics(self) -> dict[str, int]:
         """Return connection and allowlisted frame counts for this listener."""
@@ -366,7 +291,10 @@ class EventStream:
         ready: Callable[[], None],
         handle: Callable[[Event], None],
     ) -> None:
+        self._socket = socket
+        self._ready = False
         connected = False
+        backpressured = False
         pending: set[str | int] = set()
         acknowledgements: asyncio.Queue[tuple[str | int, bool, Event | None] | None] = (
             asyncio.Queue(maxsize=_ACK_QUEUE_SIZE)
@@ -374,11 +302,11 @@ class EventStream:
 
         def mark_ready(explicit: bool = False) -> None:
             nonlocal connected
-            if not connected and socket is not self._rotation_socket:
+            if not connected and self._socket is socket:
                 connected = True
                 if explicit:
                     self._counts["ready"] += 1
-                self._mark_ready(socket)
+                self._ready = not backpressured
                 ready()
 
         async def acknowledge() -> None:
@@ -400,6 +328,7 @@ class EventStream:
                     handle(event)
 
         async def read() -> bool:
+            nonlocal backpressured
             rejected = False
             async for message in socket:
                 if message.type != WSMsgType.TEXT:
@@ -446,17 +375,18 @@ class EventStream:
                 if acknowledgements.full():
                     await sleep(0)
                 if acknowledgements.full():
-                    # Preserve the listener and its events under backpressure.
-                    # Playback cannot continue while privacy reads are blocked.
-                    self._ack_backlogged = True
-                    if self._video and self._video.socket is socket:
-                        self._video.revoke()
-                    try:
-                        await acknowledgements.put((message_id, duplicate, event))
-                    finally:
-                        self._ack_backlogged = False
+                    # Preserve queued alarm events and stop media while reads pause.
+                    backpressured = True
+                    self._ready = False
+                    if self._video:
+                        self._video.closed.set()
+                    await acknowledgements.put((message_id, duplicate, event))
+                    backpressured = False
+                    self._ready = connected and self._socket is socket
                 else:
                     acknowledgements.put_nowait((message_id, duplicate, event))
+            # Stop playback and video admission before draining ACKs.
+            self._disconnect(socket)
             await acknowledgements.put(None)
             return rejected
 
@@ -465,11 +395,8 @@ class EventStream:
             rejected, _ = await asyncio.gather(*tasks)
             if rejected:
                 raise _RejectedToken
-        except (ClientError, OSError, asyncio.TimeoutError):
-            if self._video and self._video.socket is socket and self._socket is socket:
-                self._video.revoke()
-            raise
         finally:
+            self._disconnect(socket)
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -518,11 +445,6 @@ class EventStream:
                         try:
                             await self._consume(socket, ready, handle)
                         finally:
-                            if self._video and self._socket is socket:
-                                self._video.revoke()
-                                self._video.assigned.set()  # Wake cleanup waiting for assignment.
-                            self._socket = None
-                            self._connected.clear()
                             watcher.cancel()
                             await asyncio.gather(watcher, return_exceptions=True)
                 except AuthenticationError:
@@ -554,11 +476,6 @@ class EventStream:
                     failures = 0
                     if rejected is None:
                         allow_rejection_refresh = True
-                if socket is not None and socket is self._rotation_socket:
-                    self._rotation_socket = None
-                    if rejected is None and not self._budget.cooldown:
-                        failures = 0
-                        continue
                 await sleep(max(self._budget.cooldown, _backoff(failures, 2, 120)))
                 failures = min(failures + 1, 8)
         finally:

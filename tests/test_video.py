@@ -69,9 +69,9 @@ def test_flat_and_nested_status_must_agree():
             }
             v.receive(dict(frame, device_id="other"))
             v.receive(dict(frame, device_id="device", site_id="foreign"))
-            assert not v.revoked
+            assert not v.closed.is_set()
             v.receive(dict(frame, device_id="device"))
-            assert v.revoked
+            assert v.closed.is_set()
 
 
 def test_turn_scope_expiry_and_ownership():
@@ -106,7 +106,7 @@ async def test_keep_alive_reply_and_remote_hang_up(remote_hang_up):
         video.receive(dict(frame, key="video.webrtc.hang_up"))
         with pytest.raises(StopAsyncIteration):
             await asyncio.wait_for(item, 1)
-        assert video.remote_ended and not video.revoked
+        assert video.remote_ended
         video.socket.send_json.assert_not_awaited()
     else:
         video.receive(dict(frame, key="video.webrtc.candidate", candidate=None))

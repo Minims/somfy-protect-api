@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import time
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -25,10 +24,9 @@ async def finish_cleanup(coro):
 class VideoSession:
     """Own only the session correlated to our explicit WebSocket start."""
 
-    def __init__(self, socket, site, device, reconnect=None, budget=None, turn_cache=None):
+    def __init__(self, socket, site, device, *, budget=None, turn_cache=None):
         self._turn_cache = turn_cache if turn_cache is not None else {}
         self._budget = budget
-        self._reconnect = reconnect
         self.socket = socket
         self.site = site
         self.device = device
@@ -37,9 +35,6 @@ class VideoSession:
         self.queue = asyncio.Queue(maxsize=64)
         self.closed = asyncio.Event()
         self.remote_ended = False
-        self.assigned_at = 0.0
-        self.duration = 0.0
-        self.revoked = False
         self.started = False
         self.assigned = asyncio.Event()
 
@@ -68,30 +63,6 @@ class VideoSession:
             self._turn_cache[self.site] = (expires, config.copy())
             return True
         return False
-
-    def revoke(self):
-        self.revoked = True
-        self.closed.set()
-
-    async def start(self, ready, stopped):
-        """Retry once on a fresh socket only if no session was assigned."""
-        await self.control("start")
-        if self._reconnect is None:
-            return
-        try:
-            await asyncio.wait_for(self.assigned.wait(), timeout=4)
-        except asyncio.TimeoutError:
-            if stopped.is_set() or self.session or self.closed.is_set():
-                return
-            self.socket = await self._reconnect(self)
-            self.started = False
-            if stopped.is_set() or self.closed.is_set():
-                return
-            self.request = uuid4().hex.upper()
-            if not await ready(self.site, self.device):
-                raise RuntimeError("Camera unavailable")
-            if not stopped.is_set():
-                await self.control("start")
 
     async def send(self, kind, **payload):
         if self.closed.is_set() and kind != "hang_up":
@@ -128,7 +99,7 @@ class VideoSession:
                 or data.get("site_id", self.site) != self.site
             ):
                 return
-            self.revoke()
+            self.closed.set()
             return
         if not isinstance(key, str) or not key.startswith("video.webrtc."):
             return
@@ -147,17 +118,15 @@ class VideoSession:
                 and not self.session
             ):
                 self.session = sid
-                self.assigned_at = time.monotonic()
                 self.assigned.set()
             return
         if not self.session or sid != self.session or self.closed.is_set():
             return
         if kind == "hang_up":
-            self.duration = time.monotonic() - self.assigned_at
             self.remote_ended = True
             self.closed.set()
         elif self.queue.full():
-            self.revoke()
+            self.closed.set()
         elif kind in ("offer", "candidate", "turn.config", "keep_alive"):
             if kind == "turn.config" and not self._remember_turn(data.get("turn")):
                 return

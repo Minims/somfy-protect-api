@@ -19,30 +19,19 @@ from aiortc.sdp import candidate_from_sdp
 from .video import finish_cleanup
 
 SETUP_TIMEOUT = 25
-HANG_UP_GRACE = 1
-
-
-RETRY_DELAYS = (1, 2, 5)
-STABLE_SECONDS = 60
 
 
 class _ViewerTrack(MediaStreamTrack):
-    """Keep the sender and its clock alive when the camera changes peers."""
+    """Keep only the latest decoded frame for the viewer."""
 
     def __init__(self, kind):
         super().__init__()
         self.kind = kind
         self.frames = asyncio.Queue(maxsize=1)
-        self.last = None
 
     async def relay(self, source, first_frame: asyncio.Event | None = None):
-        offset = None
         while True:
             frame = await source.recv()
-            if offset is None:
-                offset = 0 if self.last is None else max(0, self.last - frame.pts)
-            frame.pts += offset
-            self.last = frame.pts + (frame.samples if self.kind == "audio" else 1)
             if self.frames.full():
                 self.frames.get_nowait()
             self.frames.put_nowait(frame)
@@ -102,11 +91,8 @@ class Playback:
         self._camera_servers = list(camera_ice_servers)
         self._ice_lock = asyncio.Lock()
         self._viewer_ready = False
-        self._camera_ended = asyncio.Event()
         self._camera = None
-        self._tracks = {}
         self._workers = []
-        self._delay = 0
         self._connected = asyncio.Event()
         self._first_frame = asyncio.Event()
         self._viewer = None
@@ -142,48 +128,13 @@ class Playback:
         answer: Callable[[str], None],
     ) -> None:
         async with stream.video(site, device, self._stopped) as video:
-            attempt = 0
-            try:
-                while not self._stopped.is_set():
-                    await self._call(video, ready, offer, answer)
-                    if (
-                        not video.remote_ended
-                        or video.revoked
-                        or self._stopped.is_set()
-                        or not self._tracks
-                        or not self._viewer
-                        or self._viewer.connectionState != "connected"
-                    ):
-                        return
-                    if video.duration >= STABLE_SECONDS:
-                        attempt = 0
-                    if attempt >= len(RETRY_DELAYS):
-                        return
-                    video = stream.renew_video(video)
-                    self._camera_ended.clear()
-                    self._connected.clear()
-                    self._first_frame.clear()
-                    self._delay = RETRY_DELAYS[attempt]
-                    attempt += 1
-            finally:
-                self.stop()
-                if self._viewer:
-                    await finish_cleanup(self._viewer.close())
-
-    async def _wait_camera_end(self, video):
-        # A camera track can finish just before the matching signalling frame.
-        await self._camera_ended.wait()
-        try:
-            await asyncio.wait_for(video.closed.wait(), HANG_UP_GRACE)
-        except asyncio.TimeoutError:
-            self.stop()
+            await self._call(video, ready, offer, answer)
 
     async def _call(self, video, ready, offer, answer):
         tasks = [
             asyncio.create_task(self._play(video, ready, offer, answer)),
             asyncio.create_task(video.closed.wait()),
             asyncio.create_task(self._stopped.wait()),
-            asyncio.create_task(self._wait_camera_end(video)),
         ]
         media_ready = asyncio.gather(self._connected.wait(), self._first_frame.wait())
         try:
@@ -202,26 +153,17 @@ class Playback:
             await finish_cleanup(self._cleanup([*tasks, media_ready]))
 
     async def _cleanup(self, tasks):
-        camera, self._camera = self._camera, None
+        self.stop()
         tasks.extend(self._workers)
-        self._workers.clear()
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        for track in self._tracks.values():
-            if not track.frames.empty():
-                track.frames.get_nowait()
-        if camera:
-            await camera.close()
+        await asyncio.gather(*(peer.close() for peer in (self._camera, self._viewer) if peer))
 
     async def _play(self, video, ready, offer, answer) -> None:
         camera = None
         servers = []
         pending = []
-        if self._delay:
-            self.stage = "camera recovery"
-            await asyncio.sleep(self._delay)
-        self.stage = "camera readiness"
         if self._stopped.is_set() or video.closed.is_set():
             return
         if not await ready(video.site, video.device):
@@ -229,7 +171,7 @@ class Playback:
         self.stage = "camera offer"
         if self._stopped.is_set() or video.closed.is_set():
             return
-        await video.start(ready, self._stopped)
+        await video.control("start")
         async for kind, value in video.messages():
             if kind == "turn.config" and camera is None and value and len(servers) < 2:
                 servers.append(_server(value))
@@ -267,21 +209,15 @@ class Playback:
                     transceiver.direction = "recvonly"
                 for candidate in pending:
                     await _add_candidate(camera, candidate)
-                local = await camera.createAnswer()
-                local.sdp = local.sdp.replace("a=setup:active", "a=setup:passive")
-                await camera.setLocalDescription(local)
+                await camera.setLocalDescription(await camera.createAnswer())
                 await video.answer(camera.localDescription.sdp)
                 self.stage = "viewer answer"
                 if video.closed.is_set() or self._stopped.is_set():
                     return
-                if self._viewer is None:
-                    await self._answer_viewer(camera, offer, answer)
-                else:
-                    self._relay(camera)
+                await self._answer_viewer(camera, offer, answer)
                 self.stage = "media connection"
 
     async def _answer_viewer(self, camera, offer, answer) -> None:
-
         viewer = self._viewer = RTCPeerConnection(
             RTCConfiguration(iceServers=self._viewer_servers)
         )
@@ -290,12 +226,7 @@ class Playback:
             RTCSessionDescription(sdp=offer, type="offer")
         )
         offered = {transceiver.kind for transceiver in viewer.getTransceivers()}
-        for receiver in camera.getReceivers():
-            track = receiver.track
-            if track and track.kind in offered and track.kind not in self._tracks:
-                relay = self._tracks[track.kind] = _ViewerTrack(track.kind)
-                viewer.addTrack(relay)
-        self._relay(camera)
+        self._relay(camera, viewer, offered)
         for transceiver in viewer.getTransceivers():
             transceiver.direction = "sendonly" if transceiver.sender.track else "inactive"
         async with self._ice_lock:
@@ -306,36 +237,31 @@ class Playback:
         await viewer.setLocalDescription(await viewer.createAnswer())
         answer(viewer.localDescription.sdp)
 
-    def _relay(self, camera):
-        sources = [r.track for r in camera.getReceivers() if r.track]
-        if not self._tracks.keys() <= {source.kind for source in sources}:
-            raise RuntimeError("Missing camera track")
-        required = self._tracks.get("video") or self._tracks.get("audio")
-        remaining = self._tracks.copy()
+    def _relay(self, camera, viewer, offered):
+        sources = [receiver.track for receiver in camera.getReceivers() if receiver.track]
+        required = "video" if "video" in offered and any(t.kind == "video" for t in sources) else "audio"
+        relayed = set()
         for source in sources:
-            track = remaining.pop(source.kind, None)
-            if track is None:
-                task = asyncio.create_task(_discard(source))
-            else:
-                first_frame = self._first_frame if track is required else None
+            if source.kind in offered and source.kind not in relayed:
+                relayed.add(source.kind)
+                track = _ViewerTrack(source.kind)
+                viewer.addTrack(track)
+                first_frame = self._first_frame if source.kind == required else None
                 task = asyncio.create_task(track.relay(source, first_frame))
                 task.add_done_callback(self._relay_done)
+            else:
+                task = asyncio.create_task(_discard(source))
             self._workers.append(task)
 
     def _relay_done(self, task):
-        if task in self._workers and not task.cancelled():
-            self._camera_ended.set()
+        if not task.cancelled():
+            self.stop()
 
     def _watch(self, peer):
         @peer.on("connectionstatechange")
         def connection_changed():
-            if peer is not self._viewer and peer is not self._camera:
-                return
             if peer.connectionState in ("failed", "closed"):
-                if peer is self._camera:
-                    self._camera_ended.set()
-                else:
-                    self.stop()
+                self.stop()
             elif not self._connected.is_set() and all(
                 item and item.connectionState == "connected"
                 for item in (self._camera, self._viewer)
