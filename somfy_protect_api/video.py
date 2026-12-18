@@ -40,7 +40,6 @@ class VideoSession:
         self.assigned_at = 0.0
         self.duration = 0.0
         self.revoked = False
-        self.retiring = False
         self.started = False
         self.assigned = asyncio.Event()
 
@@ -85,7 +84,6 @@ class VideoSession:
             if stopped.is_set() or self.session or self.closed.is_set():
                 return
             self.socket = await self._reconnect(self)
-            self.retiring = False
             self.started = False
             if stopped.is_set() or self.closed.is_set():
                 return
@@ -152,18 +150,16 @@ class VideoSession:
                 self.assigned_at = time.monotonic()
                 self.assigned.set()
             return
-        if not self.session or sid != self.session:
+        if not self.session or sid != self.session or self.closed.is_set():
             return
-        if kind == "hang_up" and not self.closed.is_set():
+        if kind == "hang_up":
             self.duration = time.monotonic() - self.assigned_at
             self.remote_ended = True
             self.closed.set()
         elif self.queue.full():
             self.revoke()
         elif kind in ("offer", "candidate", "turn.config", "keep_alive"):
-            if kind == "turn.config" and (
-                self.closed.is_set() or not self._remember_turn(data.get("turn"))
-            ):
+            if kind == "turn.config" and not self._remember_turn(data.get("turn")):
                 return
             self.queue.put_nowait((kind, data))
 
@@ -194,6 +190,8 @@ class VideoSession:
     async def messages(self):
         while not self.closed.is_set():
             kind, data = await self.queue.get()
+            if self.closed.is_set():
+                return
             if kind == "keep_alive":
                 await self.control(kind)
             elif kind == "candidate" and "candidate" not in data:

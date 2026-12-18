@@ -35,7 +35,7 @@ class _ViewerTrack(MediaStreamTrack):
         self.frames = asyncio.Queue(maxsize=1)
         self.last = None
 
-    async def relay(self, source):
+    async def relay(self, source, first_frame: asyncio.Event | None = None):
         offset = None
         while True:
             frame = await source.recv()
@@ -46,6 +46,9 @@ class _ViewerTrack(MediaStreamTrack):
             if self.frames.full():
                 self.frames.get_nowait()
             self.frames.put_nowait(frame)
+            if first_frame is not None:
+                first_frame.set()
+                first_frame = None
 
     async def recv(self):
         return await self.frames.get()
@@ -89,8 +92,14 @@ def _server(config):
 class Playback:
     """Own both peers for a single viewer. Never send media to the camera."""
 
-    def __init__(self, *, viewer_ice_servers: Sequence[RTCIceServer] = ()) -> None:
+    def __init__(
+        self,
+        *,
+        viewer_ice_servers: Sequence[RTCIceServer] = (),
+        camera_ice_servers: Sequence[RTCIceServer] = (),
+    ) -> None:
         self._viewer_servers = list(viewer_ice_servers)
+        self._camera_servers = list(camera_ice_servers)
         self._ice_lock = asyncio.Lock()
         self._viewer_ready = False
         self._camera_ended = asyncio.Event()
@@ -99,6 +108,7 @@ class Playback:
         self._workers = []
         self._delay = 0
         self._connected = asyncio.Event()
+        self._first_frame = asyncio.Event()
         self._viewer = None
         self._pending = []
         self._stopped = asyncio.Event()
@@ -152,6 +162,7 @@ class Playback:
                     video = stream.renew_video(video)
                     self._camera_ended.clear()
                     self._connected.clear()
+                    self._first_frame.clear()
                     self._delay = RETRY_DELAYS[attempt]
                     attempt += 1
             finally:
@@ -174,21 +185,21 @@ class Playback:
             asyncio.create_task(self._stopped.wait()),
             asyncio.create_task(self._wait_camera_end(video)),
         ]
-        connected = asyncio.create_task(self._connected.wait())
+        media_ready = asyncio.gather(self._connected.wait(), self._first_frame.wait())
         try:
             done, _ = await asyncio.wait(
-                [*tasks, connected],
+                [*tasks, media_ready],
                 timeout=SETUP_TIMEOUT,
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if not done:
                 raise asyncio.TimeoutError
-            if done == {connected}:
+            if done == {media_ready}:
                 done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             if tasks[0] in done:
                 tasks[0].result()
         finally:
-            await finish_cleanup(self._cleanup([*tasks, connected]))
+            await finish_cleanup(self._cleanup([*tasks, media_ready]))
 
     async def _cleanup(self, tasks):
         camera, self._camera = self._camera, None
@@ -244,7 +255,9 @@ class Playback:
                     cached = video.cached_turn()
                     if cached:
                         servers.append(_server(cached))
-                camera = RTCPeerConnection(RTCConfiguration(iceServers=servers))
+                camera = RTCPeerConnection(
+                    RTCConfiguration(iceServers=servers or self._camera_servers)
+                )
                 self._camera = camera
                 self._watch(camera)
                 await camera.setRemoteDescription(
@@ -297,11 +310,15 @@ class Playback:
         sources = [r.track for r in camera.getReceivers() if r.track]
         if not self._tracks.keys() <= {source.kind for source in sources}:
             raise RuntimeError("Missing camera track")
+        required = self._tracks.get("video") or self._tracks.get("audio")
         remaining = self._tracks.copy()
         for source in sources:
             track = remaining.pop(source.kind, None)
-            task = asyncio.create_task(track.relay(source) if track else _discard(source))
-            if track:
+            if track is None:
+                task = asyncio.create_task(_discard(source))
+            else:
+                first_frame = self._first_frame if track is required else None
+                task = asyncio.create_task(track.relay(source, first_frame))
                 task.add_done_callback(self._relay_done)
             self._workers.append(task)
 

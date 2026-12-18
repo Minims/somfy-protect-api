@@ -176,8 +176,9 @@ before requesting shutter closure and whenever the shutter is no longer
 confirmed open, including after a failed status refresh. Only one session per stream is supported.
 The viewer peer uses host candidates by default. For remote viewers, pass
 `Playback(viewer_ice_servers=[RTCIceServer(urls="stun:example.org")])`
-with your own aiortc STUN or TURN configuration. Somfy TURN credentials
-are reserved for the camera peer.
+with your own aiortc STUN or TURN configuration. Pass `camera_ice_servers`
+to configure a separate fallback for the camera peer when it has no fresh
+or unexpired cached Somfy TURN configuration.
 
 Testing so far covers the Somfy One. Long-running playback remains experimental.
 
@@ -185,7 +186,9 @@ The listener renews its connection after 30 minutes without application
 messages, deferring renewal during playback and provider cooldowns.
 If no session is assigned within four seconds, playback reconnects once,
 checks the camera again and uses a new request ID. An assigned session
-never triggers this retry, even if its media offer is delayed.
+never triggers this retry, even if its media offer is delayed. Each attempt
+has 25 seconds to connect both peers and relay its first video frame (or
+first audio frame for an audio-only viewer).
 
 After a matching remote hang-up, a connected viewer can keep the same
 browser peer while the camera reconnects. Playback rechecks privacy before

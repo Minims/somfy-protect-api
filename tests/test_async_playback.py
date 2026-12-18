@@ -219,6 +219,124 @@ async def test_playback(stream, monkeypatch, end):
         assert peer.close.await_count == int(end != "no_offer")
 
 
+@pytest.mark.parametrize("first_video_frame", [False, True])
+async def test_connected_playback_waits_for_first_video_frame(
+    stream, monkeypatch, first_video_frame
+):
+    pytest.importorskip("aiortc")
+    from somfy_protect_api import playback
+
+    camera, viewer = Peer(), Peer()
+    audio_frames, video_frames = asyncio.Queue(), asyncio.Queue()
+    audio_frames.put_nowait(Mock(pts=0, samples=960))
+    if first_video_frame:
+        video_frames.put_nowait(Mock(pts=0))
+    camera.getReceivers = lambda: [
+        Mock(track=Mock(kind="audio", recv=audio_frames.get)),
+        Mock(track=Mock(kind="video", recv=video_frames.get)),
+    ]
+    viewer.getTransceivers = lambda: [Mock(kind="video"), Mock(kind="audio")]
+    viewer.addTrack = Mock()
+    monkeypatch.setattr(playback, "RTCPeerConnection", Mock(side_effect=[camera, viewer]))
+    monkeypatch.setattr(playback, "SETUP_TIMEOUT", 0.1)
+
+    async def send(data):
+        if data["key"] == "video.webrtc.start":
+            video = stream._video
+            video.receive({"key": "video.webrtc.session", "session_id": video.request})
+            video.receive(
+                {
+                    "key": "video.webrtc.offer",
+                    "session_id": video.session,
+                    "offer": {"type": "offer", "sdp": ""},
+                }
+            )
+
+    stream._socket.send_json.side_effect = send
+    answered = asyncio.Event()
+    player = playback.Playback()
+    task = asyncio.create_task(
+        player.run(
+            stream, "site", "camera", AsyncMock(return_value=True), "",
+            lambda _: answered.set(),
+        )
+    )
+    try:
+        await asyncio.wait_for(answered.wait(), 1)
+        for peer in (camera, viewer):
+            peer.connectionState = "connected"
+            peer.changed()
+        assert player._connected.is_set() and audio_frames.empty()
+        if first_video_frame:
+            assert player._first_frame.is_set()
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.shield(task), 0.2)
+            assert not task.done()
+        else:
+            assert not player._first_frame.is_set()
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(task, 1)
+            assert task.done() and not task.cancelled()
+            assert stream._video is None
+    finally:
+        player.stop()
+        await asyncio.gather(task, return_exceptions=True)
+    camera.close.assert_awaited_once()
+    viewer.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("turn", ["fresh", "cached", "missing"])
+async def test_camera_ice_fallback_is_independent_of_viewer(stream, monkeypatch, turn):
+    pytest.importorskip("aiortc")
+    from somfy_protect_api import playback
+
+    config = {
+        "url": "turn:provider.invalid",
+        "username": "fixture",
+        "password": "fixture",
+        "expires_at": "2099-01-01T00:00:00.000Z",
+    }
+    camera_server = playback.RTCIceServer(urls="stun:camera.invalid")
+    viewer_server = playback.RTCIceServer(urls="stun:viewer.invalid")
+    peer = Mock(side_effect=[Peer(), Peer()])
+    monkeypatch.setattr(playback, "RTCPeerConnection", peer)
+
+    async def send(data):
+        if data["key"] != "video.webrtc.start":
+            return
+        video = stream._video
+        video.receive({"key": "video.webrtc.session", "session_id": video.request})
+        if turn == "fresh":
+            video.receive(
+                {"key": "video.webrtc.turn.config", "session_id": video.session, "turn": config}
+            )
+        elif turn == "cached":
+            video._remember_turn(config)
+        video.receive(
+            {
+                "key": "video.webrtc.offer",
+                "session_id": video.session,
+                "offer": {"type": "offer", "sdp": ""},
+            }
+        )
+
+    stream._socket.send_json.side_effect = send
+    player = playback.Playback(
+        viewer_ice_servers=[viewer_server], camera_ice_servers=[camera_server]
+    )
+    await asyncio.wait_for(
+        player.run(
+            stream, "site", "camera", AsyncMock(return_value=True), "",
+            lambda _: player.stop(),
+        ),
+        1,
+    )
+    assert peer.call_args_list[0].args[0].iceServers == [
+        camera_server if turn == "missing" else playback._server(config)
+    ]
+    assert peer.call_args_list[1].args[0].iceServers == [viewer_server]
+
+
 @pytest.mark.parametrize("with_id", [False, True])
 async def test_privacy_precedes_ack(stream, with_id):
     from .test_async_events import Socket

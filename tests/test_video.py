@@ -1,6 +1,8 @@
 import asyncio
 from unittest.mock import AsyncMock
 
+import pytest
+
 from somfy_protect_api.video import VideoSession
 
 
@@ -87,3 +89,35 @@ def test_turn_scope_expiry_and_ownership():
     v.receive(dict(frame, turn=config))
     assert VideoSession(None, "other", "camera", turn_cache=cache).cached_turn() is None
     assert VideoSession(None, "site", "camera", turn_cache=cache).cached_turn() == config
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remote_hang_up", [False, True])
+async def test_keep_alive_reply_and_remote_hang_up(remote_hang_up):
+    video = VideoSession(AsyncMock(), "site", "camera")
+    video.session = "ours"
+    messages = video.messages()
+    item = asyncio.create_task(anext(messages))
+    await asyncio.sleep(0)
+    frame = {"key": "video.webrtc.keep_alive", "session_id": "ours"}
+    video.receive(dict(frame, session_id="unrelated"))
+    video.receive(frame)
+    if remote_hang_up:
+        video.receive(dict(frame, key="video.webrtc.hang_up"))
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(item, 1)
+        assert video.remote_ended and not video.revoked
+        video.socket.send_json.assert_not_awaited()
+    else:
+        video.receive(dict(frame, key="video.webrtc.candidate", candidate=None))
+        assert await asyncio.wait_for(item, 1) == ("candidate", None)
+        video.socket.send_json.assert_awaited_once_with(
+            {
+                "key": "video.webrtc.keep_alive",
+                "forward": True,
+                "session_id": "ours",
+                "site_id": "site",
+                "device_id": "camera",
+            }
+        )
+    await messages.aclose()
