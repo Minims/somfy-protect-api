@@ -204,7 +204,7 @@ async def test_video_reconnect_through_event_listener(monkeypatch):
     old, new = LiveSocket(), LiveSocket()
     stream = events.EventStream(AsyncMock(), RequestBudget())
     monkeypatch.setattr(stream, "_connect", AsyncMock(side_effect=[old, new]))
-    monkeypatch.setattr(events, "_backoff", lambda *args: 0)
+    monkeypatch.setattr(events, "_backoff", lambda *args: 60)
     connected = asyncio.Event()
     listener = asyncio.create_task(stream.run(Socket(), connected.set, Mock()))
     try:
@@ -295,7 +295,7 @@ async def test_stop_during_idle_rotation():
     assert stream._video is None
 
 
-async def test_late_assignment_after_blocked_ack():
+async def test_assignment_precedes_blocked_ack():
     stream = events.EventStream(AsyncMock(), RequestBudget())
     frame = {"key": "video.webrtc.session", "message_id": 1, "session_id": "late"}
     socket = stream._socket = Socket("websocket.connection.ready", frame)
@@ -311,11 +311,69 @@ async def test_late_assignment_after_blocked_ack():
         consumer = asyncio.create_task(stream._consume(socket, Mock(), Mock()))
         await asyncio.wait_for(paused.wait(), 1)
 
-        async def close():
-            resume.set()
-            await consumer
-            stream._mark_ready(AsyncMock())
+        assert video.session == "late"
+        with pytest.raises(RuntimeError):
+            await stream._reconnect(video)
+        resume.set()
+        await consumer
 
-        socket.close = close
-        await stream._reconnect(video)
-        assert video.session is None
+
+async def test_stalled_ack_revokes_video(monkeypatch):
+    monkeypatch.setattr(events, "_ACK_TIMEOUT", 0.01)
+    stream = events.EventStream(AsyncMock(), RequestBudget())
+    socket = stream._socket = Socket({"message_id": 1})
+
+    async def blocked(_):
+        await asyncio.Event().wait()
+
+    socket.send_json.side_effect = blocked
+    async with stream.video("site", "camera") as video:
+        with pytest.raises(asyncio.TimeoutError):
+            await stream._consume(socket, Mock(), Mock())
+        assert video.revoked and video.closed.is_set()
+
+
+async def test_close_timeout_does_not_abort_rotation():
+    stream = events.EventStream(AsyncMock(), RequestBudget())
+    old = stream._socket = AsyncMock()
+    new = AsyncMock()
+
+    async def close():
+        stream._mark_ready(new)
+        raise asyncio.TimeoutError
+
+    old.close.side_effect = close
+    async with stream.video("site", "camera") as video:
+        assert await stream._reconnect(video) is new
+
+
+async def test_late_assignment_holds_reservation():
+    stream = events.EventStream(AsyncMock(), RequestBudget())
+    socket = stream._socket = AsyncMock()
+
+    async def start():
+        async with stream.video("site", "camera") as video:
+            await video.control("start")
+
+    task = asyncio.create_task(start())
+    await asyncio.sleep(0)
+    video = stream._video
+    await video.closed.wait()
+    await asyncio.sleep(0.55)
+    assert stream._video is video
+    video.receive({"key": "video.webrtc.session", "session_id": video.request})
+    await asyncio.wait_for(task, 1)
+    assert socket.send_json.await_args.args[0]["key"] == "video.webrtc.hang_up"
+
+
+@pytest.mark.parametrize("error", [OSError, asyncio.TimeoutError])
+async def test_failed_hang_up_preserves_cancellation(error):
+    stream = events.EventStream(AsyncMock(), RequestBudget())
+    stream._socket = AsyncMock()
+    stream._socket.send_json.side_effect = error
+    with pytest.raises(asyncio.CancelledError):
+        async with stream.video("site", "camera") as video:
+            video.session = "ours"
+            raise asyncio.CancelledError
+    assert stream._video is None
+    assert stream.diagnostics()["hang_up_errors"] == 1

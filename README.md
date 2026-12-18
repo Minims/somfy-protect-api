@@ -172,7 +172,8 @@ Install the `webrtc` extra for receive-only playback. Use a single
 `Playback` per viewer with the existing authenticated event stream and
 `SomfyClient.video_ready`. Forward browser ICE candidates to `candidate()`
 and call `stop()` on unsubscribe. Call `EventStream.stop_video(site, device)`
-before requesting shutter closure. Only one session per stream is supported.
+before requesting shutter closure and whenever the shutter is no longer
+confirmed open, including after a failed status refresh. Only one session per stream is supported.
 Testing so far covers the Somfy One. Long-running playback remains experimental.
 
 The listener renews its connection after 30 minutes without application

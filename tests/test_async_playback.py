@@ -198,6 +198,8 @@ async def test_playback(stream, monkeypatch, end):
             await asyncio.wait_for(closing.wait(), 1)
             task.cancel()
             await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
             assert not task.done()
             release.set()
             with pytest.raises(asyncio.CancelledError):
@@ -268,6 +270,8 @@ async def test_cancel_during_late_assignment_and_hangup(stream):
             }
         )
     await asyncio.wait_for(hanging_up.wait(), 1)
+    task.cancel()
+    await asyncio.sleep(0)
     task.cancel()
     await asyncio.sleep(0)
     assert stream._video is video
@@ -364,8 +368,9 @@ async def test_recover_camera_only(stream, monkeypatch, reason):
                 1,
             )
             camera = player._camera
-            camera.connectionState = "connected"
-            camera.changed()
+            if reason != "budget" or i != 1:
+                camera.connectionState = "connected"
+                camera.changed()
             if i == 0:
                 viewer = player._viewer
                 viewer.connectionState = "connected"
@@ -378,6 +383,11 @@ async def test_recover_camera_only(stream, monkeypatch, reason):
             if reason == "stable" and i == 3:
                 # ICE setup consumes part of a stable camera session.
                 v.assigned_at -= 60
+            if reason == "budget" and i == 0:
+                camera.connectionState = "closed"
+                camera.changed()
+                await asyncio.sleep(0)
+                assert not player._stopped.is_set()
             ended_at = asyncio.get_running_loop().time()
             v.receive({"key": "video.webrtc.hang_up", "session_id": v.session})
             if reason in ("unsubscribe", "privacy", "limit"):
@@ -433,3 +443,65 @@ async def test_track_clock_survives_replacement(kind):
         finally:
             relay.cancel()
             await asyncio.gather(relay, return_exceptions=True)
+
+
+async def test_unused_receiver_is_drained_and_cancelled():
+    playback = pytest.importorskip("somfy_protect_api.playback")
+    player = playback.Playback()
+    read, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def recv():
+        read.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    camera = Peer()
+    camera.getReceivers = lambda: [Mock(track=Mock(kind="audio", recv=recv))]
+    player._relay(camera)
+    await asyncio.wait_for(read.wait(), 1)
+    await player._cleanup([])
+    assert cancelled.is_set() and not player._workers
+
+
+async def test_track_end_without_hangup_stops_viewer(monkeypatch):
+    playback = pytest.importorskip("somfy_protect_api.playback")
+    monkeypatch.setattr(playback, "HANG_UP_GRACE", 0.01)
+    player = playback.Playback()
+    task = asyncio.create_task(asyncio.sleep(0))
+    player._workers.append(task)
+    await task
+    player._relay_done(task)
+    await player._wait_camera_end(Mock(closed=asyncio.Event()))
+    assert player._stopped.is_set()
+
+
+@pytest.mark.parametrize("value", [None, {"sdp": ""}])
+async def test_ice_completion_before_and_after_offer(stream, monkeypatch, value):
+    playback = pytest.importorskip("somfy_protect_api.playback")
+    camera, viewer = Peer(), Peer()
+    camera.addIceCandidate = AsyncMock()
+    viewer.addIceCandidate = AsyncMock()
+    viewer.remoteDescription = True
+    factory = Mock(side_effect=[camera, viewer])
+    monkeypatch.setattr(playback, "RTCPeerConnection", factory)
+    player = playback.Playback()
+    await player.candidate("", None, None)
+    async with stream.video("site", "device") as video:
+        video.start = AsyncMock()
+        video.cached_turn = Mock(return_value=dict(
+            url="turn:example.invalid", username="fake", password="fake"
+        ))
+
+        async def messages():
+            yield "candidate", value
+            yield "offer", ""
+            yield "candidate", value
+
+        video.messages = messages
+        await player._play(video, AsyncMock(return_value=True), "", Mock())
+        assert factory.call_args_list[0].args[0].iceServers[0].username == "fake"
+        await player.candidate("", None, None)
+        for peer in (camera, viewer):
+            assert [c.args for c in peer.addIceCandidate.await_args_list] == [(None,), (None,)]

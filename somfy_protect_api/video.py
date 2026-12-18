@@ -3,13 +3,30 @@
 import asyncio
 import json
 import time
+from datetime import datetime, timezone
 from uuid import uuid4
+
+
+async def finish_cleanup(coro):
+    """Keep the reservation until cleanup finishes, even on repeated cancellation."""
+    task = asyncio.create_task(coro)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        task.result()
+        raise asyncio.CancelledError
+    return task.result()
 
 
 class VideoSession:
     """Own only the session correlated to our explicit WebSocket start."""
 
-    def __init__(self, socket, site, device, reconnect=None, budget=None):
+    def __init__(self, socket, site, device, reconnect=None, budget=None, turn_cache=None):
+        self._turn_cache = turn_cache if turn_cache is not None else {}
         self._budget = budget
         self._reconnect = reconnect
         self.socket = socket
@@ -25,6 +42,30 @@ class VideoSession:
         self.revoked = False
         self.started = False
         self.assigned = asyncio.Event()
+
+    def cached_turn(self):
+        entry = self._turn_cache.get(self.site)
+        if entry:
+            expires, config = entry
+            if expires > datetime.now(timezone.utc):
+                return config
+            del self._turn_cache[self.site]
+        return None
+
+    def _remember_turn(self, config):
+        if not isinstance(config, dict) or not all(
+            isinstance(config.get(k), str) and config[k]
+            for k in ("url", "username", "password", "expires_at")
+        ):
+            return
+        try:
+            expires = datetime.strptime(
+                config["expires_at"], "%Y-%m-%dT%H:%M:%S.%fZ"
+            ).replace(tzinfo=timezone.utc)
+        except ValueError:
+            return
+        if expires > datetime.now(timezone.utc):
+            self._turn_cache[self.site] = (expires, config.copy())
 
     def revoke(self):
         self.revoked = True
@@ -75,9 +116,10 @@ class VideoSession:
         if key == "camerastatus.shutter.close" or (
             key == "device.status"
             and data.get("device_id") == self.device
-            and isinstance(status, dict)
-            and "shutter_state" in status
-            and status["shutter_state"] != "opened"
+            and any(
+                isinstance(fields, dict) and fields.get("shutter_state", "opened") != "opened"
+                for fields in (data, status)
+            )
         ):
             if (
                 data.get("device_id", self.device) != self.device
@@ -115,6 +157,8 @@ class VideoSession:
         elif self.queue.full():
             self.revoke()
         elif kind in ("offer", "candidate", "turn.config", "keep_alive"):
+            if kind == "turn.config" and not self.closed.is_set():
+                self._remember_turn(data.get("turn"))
             self.queue.put_nowait((kind, data))
 
     async def answer(self, sdp):
@@ -146,6 +190,8 @@ class VideoSession:
             kind, data = await self.queue.get()
             if kind == "keep_alive":
                 await self.control(kind)
+            elif kind == "candidate" and "candidate" not in data:
+                continue
             elif kind == "offer":
                 offer = data["offer"]
                 if isinstance(offer, str):

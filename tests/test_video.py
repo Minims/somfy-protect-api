@@ -54,3 +54,36 @@ def test_conflicting_request_and_device_are_rejected():
         assert video.session is None
     video.receive(frame)
     assert video.session == video.request
+
+
+def test_flat_and_nested_status_must_agree():
+    for value in (None, "closed", "unknown"):
+        for flat, nested in [(value, "opened"), ("opened", value)]:
+            v = VideoSession(AsyncMock(), "site", "device")
+            frame = {
+                "key": "device.status",
+                "shutter_state": flat,
+                "status": {"shutter_state": nested},
+            }
+            v.receive(dict(frame, device_id="other"))
+            v.receive(dict(frame, device_id="device", site_id="foreign"))
+            assert not v.revoked
+            v.receive(dict(frame, device_id="device"))
+            assert v.revoked
+
+
+def test_turn_scope_expiry_and_ownership():
+    cache = {}
+    v = VideoSession(AsyncMock(), "site", "camera", turn_cache=cache)
+    v.session = "ours"
+    config = dict(url="turn:example.invalid", username="fake", password="fake")
+    frame = {"key": "video.webrtc.turn.config", "session_id": "ours"}
+    for expiry in ("bad", "2000-01-01T00:00:00.000Z"):
+        v.receive(dict(frame, turn=dict(config, expires_at=expiry)))
+        assert not cache
+    config["expires_at"] = "2099-01-01T00:00:00.000Z"
+    v.receive(dict(frame, session_id="other", turn=config))
+    assert not cache
+    v.receive(dict(frame, turn=config))
+    assert VideoSession(None, "other", "camera", turn_cache=cache).cached_turn() is None
+    assert VideoSession(None, "site", "camera", turn_cache=cache).cached_turn() == config
