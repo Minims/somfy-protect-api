@@ -143,26 +143,33 @@ class EventStream:
 
     @asynccontextmanager
     async def video(self, site, device, stopped=None):
-        if self._rotating and not self._budget.cooldown:
-            waits = [asyncio.create_task(self._connected.wait())]
-            if stopped is not None:
-                waits.append(asyncio.create_task(stopped.wait()))
-            try:
-                await asyncio.wait(
-                    waits, timeout=_READY_TIMEOUT, return_when=asyncio.FIRST_COMPLETED
-                )
-            finally:
-                for task in waits:
-                    task.cancel()
-                await asyncio.gather(*waits, return_exceptions=True)
-            if stopped is not None and stopped.is_set():
-                raise RuntimeError("Viewer left")
-        if self._socket is None or self._video or self._budget.cooldown > 0:
+        if self._video is not None or self._budget.cooldown > 0:
             raise RuntimeError("Video unavailable")
+        # Reserve before waiting so stop_video can revoke a pending start.
         video = self._video = VideoSession(
             self._socket, site, device, self._reconnect, self._budget, self._turn_cache
         )
         try:
+            if self._rotating:
+                waits = [
+                    asyncio.create_task(self._connected.wait()),
+                    asyncio.create_task(video.closed.wait()),
+                ]
+                if stopped is not None:
+                    waits.append(asyncio.create_task(stopped.wait()))
+                try:
+                    await asyncio.wait(
+                        waits, timeout=_READY_TIMEOUT, return_when=asyncio.FIRST_COMPLETED
+                    )
+                finally:
+                    for task in waits:
+                        task.cancel()
+                    await asyncio.gather(*waits, return_exceptions=True)
+            if stopped is not None and stopped.is_set():
+                raise RuntimeError("Viewer left")
+            if video.closed.is_set() or self._socket is None or self._budget.cooldown > 0:
+                raise RuntimeError("Video unavailable")
+            video.socket = self._socket
             yield video
         finally:
             video = self._video

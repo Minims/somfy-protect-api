@@ -407,3 +407,45 @@ async def test_retiring_request_cannot_leak_into_next_call(late):
     if late:
         assert old.send_json.await_args.args[0]["key"] == "video.webrtc.hang_up"
         assert old.send_json.await_args.args[0]["session_id"] == "ours"
+
+
+async def test_privacy_revokes_pending_rotation():
+    stream = events.EventStream(AsyncMock(), RequestBudget())
+    stream._rotating = True
+    fresh = AsyncMock()
+
+    async def open_viewer():
+        async with stream.video("site", "camera"):
+            pytest.fail("revoked viewer acquired a session")
+
+    viewer = asyncio.create_task(open_viewer())
+    await asyncio.sleep(0)
+    stream.stop_video("site", "camera")
+    stream._mark_ready(fresh)
+    with pytest.raises(RuntimeError, match="Video unavailable"):
+        await asyncio.wait_for(viewer, 1)
+    assert stream._video is None
+    fresh.send_json.assert_not_awaited()
+
+
+@pytest.mark.parametrize("privacy", [False, True])
+async def test_stop_during_retry_preserves_new_socket(privacy):
+    stream = events.EventStream(AsyncMock(), RequestBudget())
+    old = stream._socket = AsyncMock()
+    fresh = AsyncMock()
+    stopped = asyncio.Event()
+
+    async def reconnect():
+        stream._mark_ready(fresh)
+        if privacy:
+            stream.stop_video("site", "camera")
+        else:
+            stopped.set()
+
+    old.close.side_effect = reconnect
+    async with stream.video("site", "camera") as video:
+        video.assigned.wait = AsyncMock(side_effect=asyncio.TimeoutError)
+        await video.start(AsyncMock(), stopped)
+    fresh.close.assert_not_awaited()
+    fresh.send_json.assert_not_awaited()
+    assert stream._socket is fresh and stream._video is None

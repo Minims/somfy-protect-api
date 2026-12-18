@@ -85,10 +85,10 @@ class VideoSession:
             if stopped.is_set() or self.session or self.closed.is_set():
                 return
             self.socket = await self._reconnect(self)
-            if stopped.is_set() or self.closed.is_set():
-                return
             self.retiring = False
             self.started = False
+            if stopped.is_set() or self.closed.is_set():
+                return
             self.request = uuid4().hex.upper()
             if not await ready(self.site, self.device):
                 raise RuntimeError("Camera unavailable")
