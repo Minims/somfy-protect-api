@@ -248,6 +248,42 @@ async def test_reader_disconnect_ends_video_before_draining_acks(termination):
     handle.assert_called_once_with(events.Event("alarm.end", None, None, False))
 
 
+async def test_rejected_token_is_refreshed_when_pending_ack_fails(monkeypatch):
+    original = Token("fixture-old", "fixture-refresh", 8)
+    refreshed = Token("fixture-new", "fixture-refresh", 9)
+    authorize = AsyncMock(side_effect=[original, refreshed])
+    stream = events.EventStream(authorize, RequestBudget())
+    socket = LiveSocket(events._READY)
+    ack_started, rejection_read = asyncio.Event(), asyncio.Event()
+
+    async def ack(_):
+        ack_started.set()
+        await rejection_read.wait()
+        raise OSError("fixture")
+
+    disconnect = stream._disconnect
+
+    def disconnected(closing_socket):
+        disconnect(closing_socket)
+        rejection_read.set()
+
+    socket.send_json.side_effect = ack
+    monkeypatch.setattr(stream, "_disconnect", disconnected)
+    monkeypatch.setattr(stream, "_connect", AsyncMock(side_effect=[socket, Socket(events._REJECTED)]))
+    monkeypatch.setattr(events, "sleep", AsyncMock())
+    listener = asyncio.create_task(stream.run(Socket(), Mock(), Mock()))
+    try:
+        socket.incoming.put_nowait({"message_id": 1})
+        await asyncio.wait_for(ack_started.wait(), 1)
+        socket.incoming.put_nowait(events._REJECTED)
+        await asyncio.wait_for(listener, 1)
+    finally:
+        listener.cancel()
+        await asyncio.gather(listener, return_exceptions=True)
+    assert authorize.await_args_list == [call(None), call(original)]
+    assert stream.diagnostics()["token_rejections"] == 2
+
+
 async def test_acks_after_eof_do_not_mark_socket_ready():
     stream = events.EventStream(AsyncMock(), RequestBudget())
     ready, handle = Mock(), Mock()

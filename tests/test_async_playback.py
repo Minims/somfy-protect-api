@@ -1,7 +1,8 @@
 """Exercise the playback lifecycle without network, codecs or media."""
 
 import asyncio
-from unittest.mock import AsyncMock, Mock
+from fractions import Fraction
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 
@@ -131,6 +132,7 @@ class Peer:
     "end",
     [
         "unavailable",
+        "no_assignment",
         "no_offer",
         "connecting",
         "closed",
@@ -149,8 +151,10 @@ async def test_playback(stream, monkeypatch, caplog, end):
     peers = [Peer(), Peer()]
     monkeypatch.setattr(playback, "RTCPeerConnection", Mock(side_effect=peers))
     monkeypatch.setattr(
-        playback, "SETUP_TIMEOUT", 0.1 if end in ("no_offer", "connecting") else 2
+        playback, "SETUP_TIMEOUT", 0.1 if end in ("no_assignment", "no_offer", "connecting") else 2
     )
+    if end == "no_assignment":
+        monkeypatch.setattr("somfy_protect_api.events._ASSIGNMENT_GRACE", 0.01)
     sent = []
     answered = asyncio.Event()
     closing = asyncio.Event()
@@ -166,7 +170,7 @@ async def test_playback(stream, monkeypatch, caplog, end):
 
     async def send(data):
         sent.append(data["key"].removeprefix("video.webrtc."))
-        if sent[-1] == "start":
+        if sent[-1] == "start" and end != "no_assignment":
             video = stream._video
             video.receive(
                 {
@@ -201,10 +205,15 @@ async def test_playback(stream, monkeypatch, caplog, end):
             await task
         assert not sent
         return
-    if end in ("no_offer", "connecting"):
+    if end in ("no_assignment", "no_offer", "connecting"):
         with pytest.raises(asyncio.TimeoutError):
             await task
         assert answered.is_set() == (end == "connecting")
+        assert player.stage == {
+            "no_assignment": "camera session assignment",
+            "no_offer": "camera offer",
+            "connecting": "media connection",
+        }[end]
     else:
         await asyncio.wait_for(answered.wait(), 1)
         for peer in peers:
@@ -240,12 +249,17 @@ async def test_playback(stream, monkeypatch, caplog, end):
         else:
             stream.stop_video("site", "device")
         if not end.startswith("cancel"):
-            await asyncio.wait_for(task, 1)
+            assert await asyncio.wait_for(task, 1) is {
+                "remote": playback.PlaybackEnd.CAMERA_DISCONNECTED,
+                "privacy": playback.PlaybackEnd.SHUTTER_CLOSED,
+                "socket": playback.PlaybackEnd.SIGNAL_LOST,
+                "closed": playback.PlaybackEnd.VIEWER_DISCONNECTED,
+            }[end]
     assert stream._video is None
     assert sent.count("start") == 1
-    assert sent.count("hang_up") == int(end not in ("remote", "socket"))
+    assert sent.count("hang_up") == int(end not in ("remote", "socket", "no_assignment"))
     for peer in peers:
-        assert peer.close.await_count == int(end != "no_offer")
+        assert peer.close.await_count == int(end not in ("no_assignment", "no_offer"))
 
 
 @pytest.mark.parametrize("first_video_frame", [False, True])
@@ -257,9 +271,9 @@ async def test_connected_playback_waits_for_first_video_frame(
 
     camera, viewer = Peer(), Peer()
     audio_frames, video_frames = asyncio.Queue(), asyncio.Queue()
-    audio_frames.put_nowait(Mock(pts=0, samples=960))
+    audio_frames.put_nowait(Mock(pts=0, samples=960, sample_rate=48000, time_base=Fraction(1, 48000)))
     if first_video_frame:
-        video_frames.put_nowait(Mock(pts=0))
+        video_frames.put_nowait(Mock(pts=0, time_base=Fraction(1, 90000)))
     camera.getReceivers = lambda: [
         Mock(track=Mock(kind="audio", recv=audio_frames.get)),
         Mock(track=Mock(kind="video", recv=video_frames.get)),
@@ -465,18 +479,115 @@ async def test_unused_receiver_is_drained_and_cancelled():
     assert cancelled.is_set()
 
 
-async def test_track_end_without_hangup_stops_viewer():
+@pytest.mark.parametrize("video_offered", [True, False])
+async def test_only_required_track_ends_playback(video_offered):
     playback = pytest.importorskip("somfy_protect_api.playback")
-    player = playback.Playback()
-    camera, viewer = Peer(), Peer()
-    viewer.addTrack = Mock()
     from aiortc.mediastreams import MediaStreamError
 
-    source = Mock(kind="video", recv=AsyncMock(side_effect=MediaStreamError))
-    camera.getReceivers = lambda: [Mock(track=source)]
-    player._relay(camera, {"video": Mock()})
-    await asyncio.wait_for(player._stopped.wait(), 1)
-    await player._cleanup([])
+    player = playback.Playback()
+    camera = Peer()
+    audio_ended = asyncio.Event()
+    video_ended = asyncio.Event()
+
+    async def audio_recv():
+        audio_ended.set()
+        raise MediaStreamError
+
+    async def video_recv():
+        await video_ended.wait()
+        raise MediaStreamError
+
+    camera.sources = [
+        Mock(track=Mock(kind="audio", recv=audio_recv)),
+        Mock(track=Mock(kind="video", recv=video_recv)),
+    ]
+    offered = {"audio": Mock()}
+    if video_offered:
+        offered["video"] = Mock()
+    player._relay(camera, offered)
+    try:
+        await asyncio.wait_for(audio_ended.wait(), 1)
+        await asyncio.sleep(0)
+        if video_offered:
+            assert not player._camera_ended.is_set()
+            video_ended.set()
+        await asyncio.wait_for(player._camera_ended.wait(), 1)
+    finally:
+        await player._cleanup([])
+
+
+@pytest.mark.parametrize("kind", ["audio", "video"])
+async def test_audio_buffers_bursts_while_video_keeps_latest_frame(kind):
+    playback = pytest.importorskip("somfy_protect_api.playback")
+    from aiortc.mediastreams import MediaStreamError
+
+    timestamps = [0, 960, 1920]
+    source = Mock(recv=AsyncMock(side_effect=[
+        *(Mock(pts=pts, samples=960, sample_rate=48000, time_base=Fraction(1, 48000))
+          for pts in timestamps),
+        MediaStreamError,
+    ]))
+    track = playback._ViewerTrack(kind)
+    with pytest.raises(MediaStreamError):
+        await track.relay(source)
+    received = [(await track.recv()).pts for _ in range(track.frames.qsize())]
+    assert received == (timestamps if kind == "audio" else timestamps[-1:])
+
+
+async def test_stalled_track_can_restart_without_another_viewer_answer(stream, monkeypatch):
+    playback = pytest.importorskip("somfy_protect_api.playback")
+    monkeypatch.setattr(playback, "MEDIA_TIMEOUT", 0.05)
+    camera, viewer, replacement = Peer(), Peer(), Peer()
+    factory = Mock(side_effect=[camera, viewer, replacement])
+    monkeypatch.setattr(playback, "RTCPeerConnection", factory)
+    viewer.connectionState = "connected"
+    for peer, pts, base in ((camera, 9000, 90000), (replacement, 90, 1000)):
+        peer.connectionState = "connected"
+        queue = asyncio.Queue()
+        queue.put_nowait(Mock(pts=pts, time_base=Fraction(1, base)))
+        peer.sources = [Mock(track=Mock(kind="video", recv=queue.get))]
+    starts = []
+
+    async def send(message):
+        if message["key"] == "video.webrtc.start":
+            video = stream._video
+            starts.append(video.request)
+            video.receive({"key": "video.webrtc.session", "session_id": video.request})
+            video.receive({
+                "key": "video.webrtc.offer", "session_id": video.session,
+                "offer": {"type": "offer", "sdp": ""},
+            })
+
+    stream._socket.send_json.side_effect = send
+    ready = AsyncMock(return_value=True)
+    answered = asyncio.Event()
+    answer = Mock(side_effect=lambda _: answered.set())
+    player = playback.Playback()
+
+    async def run():
+        return await player.run(stream, "site", "camera", ready, VIDEO_OFFER, answer)
+
+    async with player:
+        first = asyncio.create_task(run())
+        await asyncio.wait_for(answered.wait(), 1)
+        camera.changed()
+        track = viewer.transceivers[0].sender.replaceTrack.call_args.args[0]
+        before = await asyncio.wait_for(track.recv(), 1)
+        assert await asyncio.wait_for(first, 1) is playback.PlaybackEnd.MEDIA_STALLED
+        viewer.close.assert_not_awaited()
+
+        second = asyncio.create_task(run())
+        after = await asyncio.wait_for(track.recv(), 1)
+        assert after.pts * after.time_base > before.pts * before.time_base
+        stream._video.receive({"key": "video.webrtc.hang_up", "session_id": starts[-1]})
+        assert await asyncio.wait_for(second, 1) is playback.PlaybackEnd.CAMERA_DISCONNECTED
+        assert len(set(starts)) == 2
+
+    assert factory.call_count == 3
+    viewer.transceivers[0].sender.replaceTrack.assert_called_once()
+    viewer.close.assert_awaited_once()
+    ready.assert_has_awaits([call("site", "camera")] * 2)
+    answer.assert_called_once()
 
 
 @pytest.mark.parametrize("value", [None, {"sdp": ""}])
@@ -502,6 +613,7 @@ async def test_ice_completion_before_and_after_offer(stream, monkeypatch, value)
             yield "candidate", value
 
         video.messages = messages
+        video.assigned.set()
         await player._play(video, AsyncMock(return_value=True), VIDEO_OFFER, Mock())
         assert factory.call_args_list[0].args[0].iceServers[0].username == "fake"
         await player.candidate("", None, None)
@@ -522,6 +634,7 @@ async def test_camera_keeps_dtls_role_from_aiortc(stream, monkeypatch):
 
     async with stream.video("site", "camera") as video:
         video.messages = messages
+        video.assigned.set()
         await playback.Playback()._play(video, AsyncMock(return_value=True), VIDEO_OFFER, Mock())
 
     assert camera.setRemoteDescription.await_args.args[0].sdp == "a=setup:passive\r\n"
@@ -586,6 +699,7 @@ async def test_bad_camera_candidates_do_not_abort_negotiation(stream, monkeypatc
             yield "candidate", None
 
         video.messages = messages
+        video.assigned.set()
         await playback.Playback()._play(video, AsyncMock(return_value=True), VIDEO_OFFER, Mock())
         assert camera.addIceCandidate.await_count == 2
         camera.addIceCandidate.assert_awaited_with(None)

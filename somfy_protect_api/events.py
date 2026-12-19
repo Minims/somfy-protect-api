@@ -34,7 +34,7 @@ from ._async_transport import (
     _backoff,
     _single_send,
 )
-from .video import VideoSession, finish_cleanup
+from .video import PlaybackEnd, VideoSession, finish_cleanup
 
 _ACK_TIMEOUT = 2
 _ACK_QUEUE_SIZE = 64
@@ -140,7 +140,7 @@ class EventStream:
         """Revoke playback immediately when a shutter close is requested."""
         video = self._video
         if video and (video.site, video.device) == (site, device):
-            video.close()
+            video.close(PlaybackEnd.SHUTTER_CLOSED)
 
     @asynccontextmanager
     async def video(self, site, device, stopped=None):
@@ -308,6 +308,7 @@ class EventStream:
         self._ready = False
         connected = False
         backpressured = False
+        rejected = False
         pending: set[str | int] = set()
         hang_ups = set()
         acknowledgements: asyncio.Queue[tuple[str | int, bool, Event | None] | None] = (
@@ -341,9 +342,8 @@ class EventStream:
                     self._counts[event.kind] += 1
                     handle(event)
 
-        async def read() -> bool:
-            nonlocal backpressured
-            rejected = False
+        async def read() -> None:
+            nonlocal backpressured, rejected
             async for message in socket:
                 if message.type != WSMsgType.TEXT:
                     continue
@@ -411,11 +411,14 @@ class EventStream:
             # Stop playback and video admission before draining ACKs.
             self._disconnect(socket)
             await acknowledgements.put(None)
-            return rejected
 
         tasks = [asyncio.create_task(read()), asyncio.create_task(acknowledge())]
         try:
-            rejected, _ = await asyncio.gather(*tasks)
+            try:
+                await asyncio.gather(*tasks)
+            except Exception:
+                if not rejected:
+                    raise
             if rejected:
                 raise _RejectedToken
         finally:

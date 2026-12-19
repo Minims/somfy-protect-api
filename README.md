@@ -186,5 +186,14 @@ The listener renews its connection after 30 minutes without application
 messages, deferring renewal during playback and provider cooldowns.
 The video call uses the current event connection and makes one start request.
 Both peers must connect and relay the first video frame (or the first audio
-frame for an audio-only viewer) within 25 seconds. If the camera hangs up
-or the connection drops, playback ends and the viewer can start a new call.
+frame for an audio-only viewer) within 25 seconds. The playback stage
+distinguishes waiting for a session assignment from waiting for the offer.
+After the first frame, ten seconds without required media ends the attempt.
+
+`Playback.run()` returns a `PlaybackEnd` reason when the attempt ends.
+Callers can use `async with Playback() as playback` to retain the viewer
+peer across attempts and call `run()` again with the same viewer offer.
+The library sends the viewer answer once. Decide whether to retry based on
+the end reason and whether the viewer is still subscribed, and use bounded
+backoff. Each call checks camera readiness again before starting. Shutter
+closure and loss of event monitoring end playback without recovery.

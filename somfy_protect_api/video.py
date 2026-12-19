@@ -4,10 +4,22 @@ import asyncio
 import json
 import logging
 from datetime import datetime, timezone
+from enum import Enum
 from uuid import uuid4
 
 
 _LOGGER = logging.getLogger(__name__)
+
+
+class PlaybackEnd(str, Enum):
+    """Why a playback attempt ended."""
+
+    STOPPED = "stopped"
+    SHUTTER_CLOSED = "shutter_closed"
+    SIGNAL_LOST = "signal_lost"
+    VIEWER_DISCONNECTED = "viewer_disconnected"
+    CAMERA_DISCONNECTED = "camera_disconnected"
+    MEDIA_STALLED = "media_stalled"
 
 
 async def finish_cleanup(coro, cancellation: asyncio.CancelledError | None = None):
@@ -46,6 +58,7 @@ class VideoSession:
         self.session = None
         self.queue = asyncio.Queue(maxsize=64)
         self.closed = asyncio.Event()
+        self.end_reason = PlaybackEnd.SIGNAL_LOST
         self.remote_ended = False
         self.started = False
         self.assigned = asyncio.Event()
@@ -76,8 +89,11 @@ class VideoSession:
             return True
         return False
 
-    def close(self):
+    def close(self, reason=PlaybackEnd.SIGNAL_LOST):
+        if reason is PlaybackEnd.SHUTTER_CLOSED:
+            self.end_reason = reason
         if not self.closed.is_set():
+            self.end_reason = reason
             self.closed.set()
             while not self.queue.empty():
                 self.queue.get_nowait()
@@ -121,7 +137,7 @@ class VideoSession:
                 or data.get("site_id") not in (None, self.site)
             ):
                 return
-            self.close()
+            self.close(PlaybackEnd.SHUTTER_CLOSED)
             return
         if not isinstance(key, str) or not key.startswith("video.webrtc."):
             return
@@ -146,7 +162,7 @@ class VideoSession:
             return
         if kind == "hang_up":
             self.remote_ended = True
-            self.close()
+            self.close(PlaybackEnd.CAMERA_DISCONNECTED)
         elif kind in ("offer", "candidate", "turn.config", "keep_alive"):
             if self.queue.full():
                 self.close()
