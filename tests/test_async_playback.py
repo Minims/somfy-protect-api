@@ -90,6 +90,18 @@ async def test_fresh_privacy_and_budget(http, stored_token, state):
         client.close()
 
 
+def viewer_offer(*sections):
+    return "".join(
+        f"m={kind} 9 UDP/TLS/RTP/SAVPF {96 if kind == 'video' else 111}\r\n"
+        f"a=mid:{mid}\r\na={direction}\r\n"
+        for kind, mid, direction in sections
+    )
+
+
+VIDEO_OFFER = viewer_offer(("video", "v", "recvonly"))
+AV_OFFER = VIDEO_OFFER + viewer_offer(("audio", "a", "recvonly"))
+
+
 class Peer:
     def __init__(self):
         self.connectionState = "connecting"
@@ -98,12 +110,14 @@ class Peer:
         self.setLocalDescription = AsyncMock()
         self.createAnswer = AsyncMock(return_value=Mock(sdp=""))
         self.localDescription = Mock(sdp="")
+        self.transceivers = [Mock(kind="video", mid="v")]
+        self.sources = [Mock(track=Mock(kind="video", recv=asyncio.Event().wait))]
 
     def getTransceivers(self):
-        return []
+        return self.transceivers
 
     def getReceivers(self):
-        return []
+        return self.sources
 
     def on(self, name):
         def register(callback):
@@ -131,11 +145,6 @@ async def test_playback(stream, monkeypatch, end):
     from somfy_protect_api import playback
 
     peers = [Peer(), Peer()]
-    if end == "remote":
-        track = Mock(kind="video", recv=asyncio.Event().wait)
-        peers[0].getReceivers = lambda: [Mock(track=track)]
-        peers[1].getTransceivers = lambda: [Mock(kind="video")]
-        peers[1].addTrack = Mock()
     monkeypatch.setattr(playback, "RTCPeerConnection", Mock(side_effect=peers))
     monkeypatch.setattr(
         playback, "SETUP_TIMEOUT", 0.1 if end in ("no_offer", "connecting") else 2
@@ -177,7 +186,7 @@ async def test_playback(stream, monkeypatch, end):
             "site",
             "device",
             AsyncMock(return_value=end != "unavailable"),
-            "",
+            VIDEO_OFFER,
             lambda _: answered.set(),
         )
     )
@@ -243,8 +252,7 @@ async def test_connected_playback_waits_for_first_video_frame(
         Mock(track=Mock(kind="audio", recv=audio_frames.get)),
         Mock(track=Mock(kind="video", recv=video_frames.get)),
     ]
-    viewer.getTransceivers = lambda: [Mock(kind="video"), Mock(kind="audio")]
-    viewer.addTrack = Mock()
+    viewer.transceivers.append(Mock(kind="audio", mid="a"))
     monkeypatch.setattr(playback, "RTCPeerConnection", Mock(side_effect=[camera, viewer]))
     monkeypatch.setattr(playback, "SETUP_TIMEOUT", 0.1)
 
@@ -265,7 +273,7 @@ async def test_connected_playback_waits_for_first_video_frame(
     player = playback.Playback()
     task = asyncio.create_task(
         player.run(
-            stream, "site", "camera", AsyncMock(return_value=True), "",
+            stream, "site", "camera", AsyncMock(return_value=True), AV_OFFER,
             lambda _: answered.set(),
         )
     )
@@ -334,7 +342,7 @@ async def test_camera_ice_fallback_is_independent_of_viewer(stream, monkeypatch,
     )
     await asyncio.wait_for(
         player.run(
-            stream, "site", "camera", AsyncMock(return_value=True), "",
+            stream, "site", "camera", AsyncMock(return_value=True), VIDEO_OFFER,
             lambda _: player.stop(),
         ),
         1,
@@ -438,8 +446,8 @@ async def test_unused_receiver_is_drained_and_cancelled():
             cancelled.set()
 
     camera = Peer()
-    camera.getReceivers = lambda: [Mock(track=Mock(kind="audio", recv=recv))]
-    player._relay(camera, Peer(), {"video"})
+    camera.sources.append(Mock(track=Mock(kind="audio", recv=recv)))
+    player._relay(camera, {"video": Mock()})
     await asyncio.wait_for(read.wait(), 1)
     await player._cleanup([])
     assert cancelled.is_set()
@@ -454,7 +462,7 @@ async def test_track_end_without_hangup_stops_viewer():
 
     source = Mock(kind="video", recv=AsyncMock(side_effect=MediaStreamError))
     camera.getReceivers = lambda: [Mock(track=source)]
-    player._relay(camera, viewer, {"video"})
+    player._relay(camera, {"video": Mock()})
     await asyncio.wait_for(player._stopped.wait(), 1)
     await player._cleanup([])
 
@@ -482,7 +490,7 @@ async def test_ice_completion_before_and_after_offer(stream, monkeypatch, value)
             yield "candidate", value
 
         video.messages = messages
-        await player._play(video, AsyncMock(return_value=True), "", Mock())
+        await player._play(video, AsyncMock(return_value=True), VIDEO_OFFER, Mock())
         assert factory.call_args_list[0].args[0].iceServers[0].username == "fake"
         await player.candidate("", None, None)
         for peer in (camera, viewer):
@@ -502,7 +510,7 @@ async def test_camera_keeps_dtls_role_from_aiortc(stream, monkeypatch):
 
     async with stream.video("site", "camera") as video:
         video.messages = messages
-        await playback.Playback()._play(video, AsyncMock(return_value=True), "", Mock())
+        await playback.Playback()._play(video, AsyncMock(return_value=True), VIDEO_OFFER, Mock())
 
     assert camera.setRemoteDescription.await_args.args[0].sdp == "a=setup:passive\r\n"
     assert camera.setLocalDescription.await_args.args[0].sdp == "a=setup:active\r\n"
@@ -515,9 +523,10 @@ async def test_viewer_candidate_order_and_directions(monkeypatch):
     viewer = Peer()
     factory = Mock(return_value=viewer)
     monkeypatch.setattr(playback, "RTCPeerConnection", factory)
-    video, audio = Mock(kind="video"), Mock(kind="audio")
-    audio.sender.track = None
-    viewer.getTransceivers = lambda: [video, audio]
+    inactive = Mock(kind="video", mid="inactive")
+    video, audio = Mock(kind="video", mid="v"), Mock(kind="audio", mid="a")
+    viewer.transceivers = [inactive, video, audio]
+    offer = viewer_offer(("video", "inactive", "inactive")) + AV_OFFER
     blocked, resume = asyncio.Event(), asyncio.Event()
     order = []
 
@@ -531,14 +540,19 @@ async def test_viewer_candidate_order_and_directions(monkeypatch):
     viewer.addIceCandidate = add
     for port in (5001, 5002):
         await player.candidate(f"1 1 UDP 1 127.0.0.1 {port} typ host", "0", 0)
-    answer = asyncio.create_task(player._answer_viewer(Peer(), "", Mock()))
+    answer = asyncio.create_task(player._answer_viewer(Peer(), offer, Mock()))
     await asyncio.wait_for(blocked.wait(), 1)
     end = asyncio.create_task(player.candidate("", None, None))
     await asyncio.sleep(0)
     resume.set()
     await asyncio.gather(answer, end)
     assert order == [5001, 5002, None]
-    assert (video.direction, audio.direction) == ("sendonly", "inactive")
+    assert (inactive.direction, video.direction, audio.direction) == (
+        "inactive", "sendonly", "inactive"
+    )
+    inactive.sender.replaceTrack.assert_not_called()
+    video.sender.replaceTrack.assert_called_once()
+    await player._cleanup([])
     assert factory.call_args.args[0].iceServers == [relay]
 
 
@@ -560,6 +574,21 @@ async def test_bad_camera_candidates_do_not_abort_negotiation(stream, monkeypatc
             yield "candidate", None
 
         video.messages = messages
-        await playback.Playback()._play(video, AsyncMock(return_value=True), "", Mock())
+        await playback.Playback()._play(video, AsyncMock(return_value=True), VIDEO_OFFER, Mock())
         assert camera.addIceCandidate.await_count == 2
         camera.addIceCandidate.assert_awaited_with(None)
+
+async def test_audio_only_requires_an_audio_only_viewer(monkeypatch):
+    playback = pytest.importorskip("somfy_protect_api.playback")
+    camera, viewer = Peer(), Peer()
+    camera.sources = [Mock(track=Mock(kind="audio", recv=asyncio.Event().wait))]
+    viewer.transceivers.append(Mock(kind="audio", mid="a"))
+    monkeypatch.setattr(playback, "RTCPeerConnection", Mock(return_value=viewer))
+    player = playback.Playback()
+    with pytest.raises(RuntimeError, match="Missing video track"):
+        await player._answer_viewer(camera, AV_OFFER, Mock())
+    await player._answer_viewer(
+        camera, viewer_offer(("video", "v", "sendonly"), ("audio", "a", "recvonly")), Mock()
+    )
+    assert [t.direction for t in viewer.transceivers] == ["inactive", "sendonly"]
+    await player._cleanup([])

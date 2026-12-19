@@ -39,6 +39,7 @@ from .video import VideoSession, finish_cleanup
 _ACK_TIMEOUT = 2
 _ACK_QUEUE_SIZE = 64
 _ASSIGNMENT_GRACE = 4
+_MAX_LATE_STARTS = 32
 _IDLE_SECONDS = 30 * 60
 _ENDPOINT = URL("wss://websocket.myfox.io/events/websocket")
 _READY = "websocket.connection.ready"
@@ -133,12 +134,13 @@ class EventStream:
         self._socket = None
         self._ready = False
         self._video = None
+        self._late_starts = {}
 
     def stop_video(self, site: str, device: str) -> None:
         """Revoke playback immediately when a shutter close is requested."""
         video = self._video
         if video and (video.site, video.device) == (site, device):
-            video.closed.set()
+            video.close()
 
     @asynccontextmanager
     async def video(self, site, device, stopped=None):
@@ -155,7 +157,7 @@ class EventStream:
         try:
             yield video
         finally:
-            video.closed.set()
+            video.close()
             try:
                 await finish_cleanup(self._finish_video(video))
             finally:
@@ -167,19 +169,26 @@ class EventStream:
             try:
                 await asyncio.wait_for(video.assigned.wait(), _ASSIGNMENT_GRACE)
             except asyncio.TimeoutError:
-                return
+                if not video.session and self._socket is video.socket:
+                    if len(self._late_starts) == _MAX_LATE_STARTS:
+                        del self._late_starts[next(iter(self._late_starts))]
+                    self._late_starts[video.request] = video
         if video.session and not video.remote_ended and self._socket is video.socket:
-            try:
-                await asyncio.wait_for(video.control("hang_up"), 2)
-            except (ClientError, OSError, asyncio.TimeoutError):
-                self._counts["hang_up_errors"] += 1
+            await self._hang_up(video)
+
+    async def _hang_up(self, video):
+        try:
+            await video.control("hang_up")
+        except (ClientError, OSError, asyncio.TimeoutError):
+            self._counts["hang_up_errors"] += 1
 
     def _disconnect(self, socket) -> None:
         if self._socket is socket:
             self._socket = None
             self._ready = False
+            self._late_starts.clear()
             if self._video and self._video.socket is socket:
-                self._video.closed.set()
+                self._video.close()
                 self._video.assigned.set()  # Wake cleanup waiting for an assignment.
 
     async def _watch_idle(self, socket):
@@ -296,6 +305,7 @@ class EventStream:
         connected = False
         backpressured = False
         pending: set[str | int] = set()
+        hang_ups = set()
         acknowledgements: asyncio.Queue[tuple[str | int, bool, Event | None] | None] = (
             asyncio.Queue(maxsize=_ACK_QUEUE_SIZE)
         )
@@ -354,10 +364,19 @@ class EventStream:
                 valid_id = _identifier(message_id) is not None or type(message_id) is int
                 duplicate = valid_id and (message_id in self._seen or message_id in pending)
                 video = self._video
-                if video and not duplicate:
-                    if kind in ("camerastatus.shutter.close", "device.status") or (
-                        valid_id and video.socket is socket and self._socket is socket
-                    ):
+                if not duplicate and self._socket is socket:
+                    if kind == "video.webrtc.session":
+                        request = data.get("request_session_id", data.get("session_id"))
+                        late = self._late_starts.get(request) if isinstance(request, str) else None
+                        if late:
+                            late.receive(data)
+                            if late.session:
+                                del self._late_starts[request]
+                                if len(hang_ups) < _MAX_LATE_STARTS:
+                                    task = asyncio.create_task(self._hang_up(late))
+                                    hang_ups.add(task)
+                                    task.add_done_callback(hang_ups.discard)
+                    if video and (valid_id or kind in ("camerastatus.shutter.close", "device.status")):
                         video.receive(data)
                 if not valid_id:
                     continue
@@ -379,7 +398,7 @@ class EventStream:
                     backpressured = True
                     self._ready = False
                     if self._video:
-                        self._video.closed.set()
+                        self._video.close()
                     await acknowledgements.put((message_id, duplicate, event))
                     backpressured = False
                     self._ready = connected and self._socket is socket
@@ -397,6 +416,7 @@ class EventStream:
                 raise _RejectedToken
         finally:
             self._disconnect(socket)
+            tasks.extend(hang_ups)
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)

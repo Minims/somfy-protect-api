@@ -64,21 +64,31 @@ class VideoSession:
             return True
         return False
 
+    def close(self):
+        if not self.closed.is_set():
+            self.closed.set()
+            while not self.queue.empty():
+                self.queue.get_nowait()
+            self.queue.put_nowait(None)
+
     async def send(self, kind, **payload):
-        if self.closed.is_set() and kind != "hang_up":
-            raise RuntimeError("Video unavailable")
-        if kind == "start":
-            if self._budget and self._budget.cooldown > 0:
+        async def write():
+            if self.closed.is_set() and kind != "hang_up":
                 raise RuntimeError("Video unavailable")
-            self.started = True
-        await self.socket.send_json(
-            dict(
-                key="video.webrtc." + kind,
-                forward=True,
-                session_id=self.session or self.request,
-                **payload,
+            if kind == "start":
+                if self._budget and self._budget.cooldown > 0:
+                    raise RuntimeError("Video unavailable")
+                self.started = True
+            await self.socket.send_json(
+                dict(
+                    key="video.webrtc." + kind,
+                    forward=True,
+                    session_id=self.session or self.request,
+                    **payload,
+                )
             )
-        )
+
+        await asyncio.wait_for(write(), 2)
 
     async def control(self, kind):
         await self.send(kind, site_id=self.site, device_id=self.device)
@@ -95,17 +105,17 @@ class VideoSession:
             )
         ):
             if (
-                data.get("device_id", self.device) != self.device
-                or data.get("site_id", self.site) != self.site
+                data.get("device_id") not in (None, self.device)
+                or data.get("site_id") not in (None, self.site)
             ):
                 return
-            self.closed.set()
+            self.close()
             return
         if not isinstance(key, str) or not key.startswith("video.webrtc."):
             return
         if (
-            data.get("device_id", self.device) != self.device
-            or data.get("site_id", self.site) != self.site
+            data.get("device_id") not in (None, self.device)
+            or data.get("site_id") not in (None, self.site)
         ):
             return
         sid = data.get("session_id")
@@ -124,10 +134,11 @@ class VideoSession:
             return
         if kind == "hang_up":
             self.remote_ended = True
-            self.closed.set()
-        elif self.queue.full():
-            self.closed.set()
+            self.close()
         elif kind in ("offer", "candidate", "turn.config", "keep_alive"):
+            if self.queue.full():
+                self.close()
+                return
             if kind == "turn.config" and not self._remember_turn(data.get("turn")):
                 return
             self.queue.put_nowait((kind, data))
@@ -158,9 +169,10 @@ class VideoSession:
 
     async def messages(self):
         while not self.closed.is_set():
-            kind, data = await self.queue.get()
+            item = await self.queue.get()
             if self.closed.is_set():
                 return
+            kind, data = item
             if kind == "keep_alive":
                 await self.control(kind)
             elif kind == "candidate" and "candidate" not in data:

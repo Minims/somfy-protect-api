@@ -12,12 +12,11 @@ The transport remains derived from the above release. The portable REST
 contracts and OAuth client registration follow Minims/somfy-protect-api
 development commit 0cc1042ddf5e69f340b38e8e4ceddd4b87295ef3, GPL-3.0-only.
 
-The event client in `events.py` adapts the socket endpoint, acknowledgement
-and the idle timeout and selected event keys from `somfy_protect/websocket` at the
+The event client in `events.py` adapts the socket endpoint, acknowledgement,
+idle timeout and selected event keys from `somfy_protect/websocket` at the
 SomfyProtect2MQTT revision above. The async transport uses aiohttp.
 
 The experimental video client in `video.py` and `playback.py` adapts session
 signalling and receive-only negotiation from
 `somfyProtect2Mqtt/somfy_protect/websocket/__init__.py` and
 `somfyProtect2Mqtt/somfy_protect/webrtc_handler.py` in the same SomfyProtect2MQTT release.
-Bounded recovery after a remote hang-up also follows these sources.

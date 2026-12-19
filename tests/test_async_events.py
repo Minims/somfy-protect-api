@@ -410,3 +410,34 @@ async def test_failed_hang_up_preserves_cancellation(error):
             raise asyncio.CancelledError
     assert stream._video is None
     assert stream.diagnostics()["hang_up_errors"] == 1
+
+
+async def test_assignment_after_grace_is_hung_up_without_interrupting_events(monkeypatch):
+    monkeypatch.setattr(events, "_ASSIGNMENT_GRACE", 0)
+    stream = events.EventStream(AsyncMock(), RequestBudget())
+    socket = LiveSocket(events._READY)
+    hung_up, alarm_delivered = asyncio.Event(), asyncio.Event()
+
+    def sent(frame):
+        if frame.get("key") == "video.webrtc.hang_up":
+            assert frame["session_id"] == "late"
+            hung_up.set()
+
+    socket.send_json.side_effect = sent
+    listener = await start_listener(stream, socket, lambda _: alarm_delivered.set())
+    try:
+        async with stream.video("site", "camera") as old:
+            await old.control("start")
+        async with stream.video("site", "camera") as new:
+            socket.incoming.put_nowait({
+                "key": "video.webrtc.session", "message_id": 1,
+                "request_session_id": old.request, "session_id": "late",
+            })
+            socket.incoming.put_nowait({"key": "alarm.end", "message_id": 2})
+            await asyncio.wait_for(hung_up.wait(), 1)
+            await asyncio.wait_for(alarm_delivered.wait(), 1)
+            assert not new.closed.is_set() and new.session is None
+            socket.close.assert_not_awaited()
+    finally:
+        await socket.close()
+        await listener

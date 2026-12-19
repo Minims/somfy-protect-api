@@ -14,7 +14,7 @@ from aiortc import (
     RTCPeerConnection,
     RTCSessionDescription,
 )
-from aiortc.sdp import candidate_from_sdp
+from aiortc.sdp import SessionDescription, candidate_from_sdp
 
 from .video import finish_cleanup
 
@@ -158,7 +158,13 @@ class Playback:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await asyncio.gather(*(peer.close() for peer in (self._camera, self._viewer) if peer))
+        results = await asyncio.gather(
+            *(asyncio.wait_for(peer.close(), 5) for peer in (self._camera, self._viewer) if peer),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, Exception):
+                raise result
 
     async def _play(self, video, ready, offer, answer) -> None:
         camera = None
@@ -225,10 +231,16 @@ class Playback:
         await viewer.setRemoteDescription(
             RTCSessionDescription(sdp=offer, type="offer")
         )
-        offered = {transceiver.kind for transceiver in viewer.getTransceivers()}
-        self._relay(camera, viewer, offered)
+        receiving = {
+            media.rtp.muxId for media in SessionDescription.parse(offer).media
+            if media.port and media.direction in (None, "sendrecv", "recvonly")
+        }
+        offered = {}
         for transceiver in viewer.getTransceivers():
-            transceiver.direction = "sendonly" if transceiver.sender.track else "inactive"
+            transceiver.direction = "inactive"
+            if transceiver.mid in receiving:
+                offered.setdefault(transceiver.kind, transceiver)
+        self._relay(camera, offered)
         async with self._ice_lock:
             for candidate in self._pending:
                 await _add_candidate(viewer, candidate)
@@ -237,20 +249,22 @@ class Playback:
         await viewer.setLocalDescription(await viewer.createAnswer())
         answer(viewer.localDescription.sdp)
 
-    def _relay(self, camera, viewer, offered):
+    def _relay(self, camera, offered):
+        required = "video" if "video" in offered else "audio"
         sources = [receiver.track for receiver in camera.getReceivers() if receiver.track]
-        required = "video" if "video" in offered and any(t.kind == "video" for t in sources) else "audio"
-        relayed = set()
+        if not any(source.kind == required for source in sources) or required not in offered:
+            raise RuntimeError(f"Missing {required} track")
         for source in sources:
-            if source.kind in offered and source.kind not in relayed:
-                relayed.add(source.kind)
+            transceiver = offered.pop(source.kind, None)
+            if transceiver is None:
+                task = asyncio.create_task(_discard(source))
+            else:
                 track = _ViewerTrack(source.kind)
-                viewer.addTrack(track)
+                transceiver.sender.replaceTrack(track)
+                transceiver.direction = "sendonly"
                 first_frame = self._first_frame if source.kind == required else None
                 task = asyncio.create_task(track.relay(source, first_frame))
                 task.add_done_callback(self._relay_done)
-            else:
-                task = asyncio.create_task(_discard(source))
             self._workers.append(task)
 
     def _relay_done(self, task):

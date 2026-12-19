@@ -121,3 +121,24 @@ async def test_keep_alive_reply_and_remote_hang_up(remote_hang_up):
             }
         )
     await messages.aclose()
+
+
+def test_privacy_event_with_null_site_matches_device():
+    video = VideoSession(AsyncMock(), "site", "camera")
+    close = {"key": "camerastatus.shutter.close", "device_id": "camera"}
+    video.receive(dict(close, site_id="foreign"))
+    assert not video.closed.is_set()
+    video.receive(dict(close, site_id=None))
+    assert video.closed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_hangup_wakes_empty_signalling_queue():
+    video = VideoSession(AsyncMock(), "site", "camera")
+    video.session = "ours"
+    consumer = asyncio.create_task(anext(video.messages()))
+    await asyncio.sleep(0)
+    assert not consumer.done()
+    video.receive({"key": "video.webrtc.hang_up", "session_id": "ours"})
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(consumer, 1)
