@@ -137,6 +137,7 @@ class Playback:
             asyncio.create_task(self._stopped.wait()),
         ]
         media_ready = asyncio.gather(self._connected.wait(), self._first_frame.wait())
+        cancellation = None
         try:
             done, _ = await asyncio.wait(
                 [*tasks, media_ready],
@@ -149,8 +150,11 @@ class Playback:
                 done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             if tasks[0] in done:
                 tasks[0].result()
+        except asyncio.CancelledError as error:
+            cancellation = error
+            raise
         finally:
-            await finish_cleanup(self._cleanup([*tasks, media_ready]))
+            await finish_cleanup(self._cleanup([*tasks, media_ready]), cancellation)
 
     async def _cleanup(self, tasks):
         self.stop()

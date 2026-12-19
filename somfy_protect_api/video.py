@@ -2,23 +2,35 @@
 
 import asyncio
 import json
+import logging
 from datetime import datetime, timezone
 from uuid import uuid4
 
 
-async def finish_cleanup(coro):
-    """Keep the reservation until cleanup finishes, even on repeated cancellation."""
+_LOGGER = logging.getLogger(__name__)
+
+
+async def finish_cleanup(coro, cancellation: asyncio.CancelledError | None = None):
+    """Finish cleanup before propagating the first cancellation."""
     task = asyncio.create_task(coro)
-    cancelled = False
     while not task.done():
         try:
             await asyncio.shield(task)
-        except asyncio.CancelledError:
-            cancelled = True
-    if cancelled:
+        except asyncio.CancelledError as error:
+            if cancellation is None:
+                cancellation = error
+        except Exception:
+            break
+
+    if cancellation is None:
+        return task.result()
+    try:
         task.result()
-        raise asyncio.CancelledError
-    return task.result()
+    except asyncio.CancelledError:
+        pass
+    except Exception as error:
+        _LOGGER.warning("WebRTC cleanup failed during cancellation (%s)", type(error).__name__)
+    raise cancellation
 
 
 class VideoSession:

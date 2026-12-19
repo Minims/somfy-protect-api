@@ -154,12 +154,16 @@ class EventStream:
         video = self._video = VideoSession(
             self._socket, site, device, budget=self._budget, turn_cache=self._turn_cache
         )
+        cancellation = None
         try:
             yield video
+        except asyncio.CancelledError as error:
+            cancellation = error
+            raise
         finally:
             video.close()
             try:
-                await finish_cleanup(self._finish_video(video))
+                await finish_cleanup(self._finish_video(video), cancellation)
             finally:
                 self._video = None
 

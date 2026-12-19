@@ -441,3 +441,20 @@ async def test_assignment_after_grace_is_hung_up_without_interrupting_events(mon
     finally:
         await socket.close()
         await listener
+
+
+async def test_unexpected_video_cleanup_failure_preserves_cancellation(caplog):
+    stream = events.EventStream(AsyncMock(), RequestBudget())
+    stream._socket = AsyncMock()
+    stream._ready = True
+    stream._socket.send_json.side_effect = RuntimeError("fixture")
+    cancellation = asyncio.CancelledError("video caller cancelled")
+
+    with pytest.raises(asyncio.CancelledError) as caught:
+        async with stream.video("site", "camera") as video:
+            video.session = "ours"
+            raise cancellation
+
+    assert caught.value is cancellation
+    assert stream._video is None
+    assert "WebRTC cleanup failed during cancellation (RuntimeError)" in caplog.messages

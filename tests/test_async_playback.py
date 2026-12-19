@@ -135,12 +135,14 @@ class Peer:
         "connecting",
         "closed",
         "cancel",
+        "cancel_close_error",
+        "cancel_close_timeout",
         "privacy",
         "socket",
         "remote",
     ],
 )
-async def test_playback(stream, monkeypatch, end):
+async def test_playback(stream, monkeypatch, caplog, end):
     pytest.importorskip("aiortc")
     from somfy_protect_api import playback
 
@@ -157,6 +159,10 @@ async def test_playback(stream, monkeypatch, end):
     async def pause_close():
         closing.set()
         await release.wait()
+        if end == "cancel_close_error":
+            raise OSError("fixture")
+        if end == "cancel_close_timeout":
+            raise asyncio.TimeoutError
 
     async def send(data):
         sent.append(data["key"].removeprefix("video.webrtc."))
@@ -208,18 +214,24 @@ async def test_playback(stream, monkeypatch, end):
         if end == "closed":
             peers[1].connectionState = "closed"
             peers[1].changed()
-        elif end == "cancel":
+        elif end.startswith("cancel"):
             peers[0].close.side_effect = pause_close
-            task.cancel()
+            task.cancel("original cancellation")
             await asyncio.wait_for(closing.wait(), 1)
-            task.cancel()
-            await asyncio.sleep(0)
-            task.cancel()
-            await asyncio.sleep(0)
+            if end != "cancel_close_error":
+                task.cancel("during cleanup")
+                await asyncio.sleep(0)
+                task.cancel("during cleanup again")
+                await asyncio.sleep(0)
             assert not task.done()
             release.set()
-            with pytest.raises(asyncio.CancelledError):
+            with pytest.raises(asyncio.CancelledError, match="original cancellation"):
                 await task
+            if end != "cancel":
+                error_name = (
+                    "OSError" if end == "cancel_close_error" else asyncio.TimeoutError.__name__
+                )
+                assert f"WebRTC cleanup failed during cancellation ({error_name})" in caplog.messages
         elif end == "remote":
             stream._video.receive({"key": "video.webrtc.hang_up", "session_id": "ours"})
         elif end == "socket":
@@ -227,7 +239,7 @@ async def test_playback(stream, monkeypatch, end):
             stream._video.closed.set()
         else:
             stream.stop_video("site", "device")
-        if end != "cancel":
+        if not end.startswith("cancel"):
             await asyncio.wait_for(task, 1)
     assert stream._video is None
     assert sent.count("start") == 1
