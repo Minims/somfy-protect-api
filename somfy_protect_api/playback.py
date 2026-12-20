@@ -232,7 +232,9 @@ class Playback:
         viewer = None
         if not self._keep_viewer:
             self.stop()
+        if not self._keep_viewer or not self._viewer_ready:
             viewer, self._viewer = self._viewer, None
+            self._viewer_ready = False
         tasks.extend(self._workers)
         self._workers.clear()
         for task in tasks:
@@ -240,6 +242,8 @@ class Playback:
         await asyncio.gather(*tasks, return_exceptions=True)
         for track in self._tracks.values():
             track.clear()
+        if viewer is not None:
+            self._tracks.clear()
         results = await asyncio.gather(
             *(asyncio.wait_for(peer.close(), 5) for peer in (camera, viewer) if peer),
             return_exceptions=True,
@@ -328,13 +332,13 @@ class Playback:
             if transceiver.mid in receiving:
                 offered.setdefault(transceiver.kind, transceiver)
         self._relay(camera, offered)
+        await viewer.setLocalDescription(await viewer.createAnswer())
         async with self._ice_lock:
             for candidate in self._pending:
                 await _add_candidate(viewer, candidate)
+            answer(viewer.localDescription.sdp)
             self._pending.clear()
             self._viewer_ready = True
-        await viewer.setLocalDescription(await viewer.createAnswer())
-        answer(viewer.localDescription.sdp)
 
     def _relay(self, camera, offered=None):
         kinds = self._tracks if offered is None else offered

@@ -590,6 +590,68 @@ async def test_stalled_track_can_restart_without_another_viewer_answer(stream, m
     answer.assert_called_once()
 
 
+async def test_retry_renegotiates_viewer_and_replays_ice_after_interruption(stream, monkeypatch):
+    playback = pytest.importorskip("somfy_protect_api.playback")
+    camera, incomplete, replacement, viewer = Peer(), Peer(), Peer(), Peer()
+    monkeypatch.setattr(
+        playback, "RTCPeerConnection", Mock(side_effect=[camera, incomplete, replacement, viewer])
+    )
+    incomplete.addIceCandidate = AsyncMock()
+    viewer.addIceCandidate = AsyncMock()
+    gathering = asyncio.Event()
+    answered = asyncio.Event()
+
+    async def gather_then_wait(_):
+        gathering.set()
+        await asyncio.Event().wait()
+
+    incomplete.setLocalDescription.side_effect = gather_then_wait
+
+    async def send(message):
+        if message["key"] == "video.webrtc.start":
+            video = stream._video
+            video.receive({"key": "video.webrtc.session", "session_id": video.request})
+            video.receive({
+                "key": "video.webrtc.offer", "session_id": video.session,
+                "offer": {"type": "offer", "sdp": ""},
+            })
+
+    def hang_up():
+        video = stream._video
+        video.receive({"key": "video.webrtc.hang_up", "session_id": video.session})
+
+    stream._socket.send_json.side_effect = send
+    player = playback.Playback()
+    ready = AsyncMock(return_value=True)
+    answer = Mock(side_effect=lambda _: answered.set())
+
+    async def run():
+        return await player.run(stream, "site", "camera", ready, VIDEO_OFFER, answer)
+
+    async with player:
+        await player.candidate("1 1 UDP 1 127.0.0.1 5001 typ host", "v", 0)
+        first = asyncio.create_task(run())
+        await asyncio.wait_for(gathering.wait(), 1)
+        await player.candidate("2 1 UDP 1 127.0.0.1 5002 typ host", "v", 0)
+        hang_up()
+        assert await asyncio.wait_for(first, 1) is playback.PlaybackEnd.CAMERA_DISCONNECTED
+        answer.assert_not_called()
+        incomplete.close.assert_awaited_once()
+
+        await player.candidate("", None, None)
+        second = asyncio.create_task(run())
+        await asyncio.wait_for(answered.wait(), 1)
+        assert viewer.setRemoteDescription.await_args.args[0].sdp == VIDEO_OFFER
+        candidates = [entry.args[0] for entry in viewer.addIceCandidate.await_args_list]
+        assert [candidate.port if candidate else None for candidate in candidates] == [5001, 5002, None]
+        answer.assert_called_once_with(viewer.localDescription.sdp)
+        hang_up()
+        assert await asyncio.wait_for(second, 1) is playback.PlaybackEnd.CAMERA_DISCONNECTED
+        viewer.close.assert_not_awaited()
+
+    viewer.close.assert_awaited_once()
+
+
 @pytest.mark.parametrize("value", [None, {"sdp": ""}])
 async def test_ice_completion_before_and_after_offer(stream, monkeypatch, value):
     playback = pytest.importorskip("somfy_protect_api.playback")
