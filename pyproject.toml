@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "somfy-protect-api"
-version = "0.3.0"
+version = "0.4.0"
 description = "A Somfy Protect API library"
 authors = ["Minims <github@minims.fr>"]
 readme = "README.md"
@@ -17,8 +17,10 @@ certifi = ">=2021.10.8"
 urllib3 = ">=1.26,<3.0"
 aiohttp = {version = ">=3.12,<4.0", optional = true}
 yarl = {version = ">=1.13,<2.0", optional = true}
+aiortc = {version = ">=1.14,<2", optional = true}
 
 [tool.poetry.extras]
+webrtc = ["aiohttp", "yarl", "aiortc"]
 async = ["aiohttp", "yarl"]
 
 [tool.poetry.group.dev.dependencies]

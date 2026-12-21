@@ -242,14 +242,7 @@ async def test_listener_reconnects_after_oauth_network_error(monkeypatch) -> Non
     connect = AsyncMock(return_value=socket)
     monkeypatch.setattr(stream, "_connect", connect)
     sleep = AsyncMock()
-    monkeypatch.setattr(
-        events,
-        "asyncio",
-        type("AsyncioFixture", (), {
-            "sleep": sleep,
-            "TimeoutError": asyncio.TimeoutError,
-        }),
-    )
+    monkeypatch.setattr(events, "sleep", sleep)
     monkeypatch.setattr(events, "_backoff", lambda attempt, base, cap: 2**attempt)
 
     with pytest.raises(asyncio.CancelledError):
@@ -366,7 +359,7 @@ async def test_admitted_handshake_timeout_accounting(monkeypatch, expire):
         monkeypatch.setattr(
             events,
             "asyncio",
-            SimpleNamespace(wait_for=expire_after_admission, TimeoutError=asyncio.TimeoutError),
+            SimpleNamespace(wait_for=expire_after_admission, TimeoutError=asyncio.TimeoutError, Event=asyncio.Event),
         )
 
     budget = RequestBudget()
@@ -424,15 +417,7 @@ async def test_disconnect_retries_through_listener_not_aiohttp(
         if sleeps == 2:
             raise asyncio.CancelledError
 
-    monkeypatch.setattr(
-        events,
-        "asyncio",
-        SimpleNamespace(
-            sleep=sleep,
-            wait_for=asyncio.wait_for,
-            TimeoutError=asyncio.TimeoutError,
-        ),
-    )
+    monkeypatch.setattr(events, "sleep", sleep)
     monkeypatch.setattr(events, "_backoff", lambda attempt, base, cap: 1)
 
     budget = RequestBudget()
@@ -495,15 +480,7 @@ async def test_rejected_socket_token_refreshes_only_once(monkeypatch) -> None:
         side_effect=[events._RejectedToken, events._RejectedToken]
     )
     sleep = AsyncMock()
-    monkeypatch.setattr(
-        events,
-        "asyncio",
-        SimpleNamespace(
-            sleep=sleep,
-            wait_for=asyncio.wait_for,
-            TimeoutError=asyncio.TimeoutError,
-        ),
-    )
+    monkeypatch.setattr(events, "sleep", sleep)
     monkeypatch.setattr(events, "_backoff", lambda attempt, base, cap: 1)
 
     await stream.run(

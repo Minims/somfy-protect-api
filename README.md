@@ -3,8 +3,9 @@
 Somfy Protect REST and authentication client, based on the implementation
 in [SomfyProtect2MQTT](https://github.com/Minims/SomfyProtect2MQTT).
 
-Version **0.3.0** requires **Python 3.10 or newer** and adds optional native async
-REST and WebSocket event hints. The REST API covers sites, devices, users,
+Version **0.4.0** requires **Python 3.10 or newer** and adds optional experimental
+WebRTC playback alongside native async REST and WebSocket event hints.
+The REST API covers sites, devices, users,
 security levels, alarm commands, snapshots, scenarios, history, video events,
 siren tests and access commands.
 See [issue #13](https://github.com/Minims/somfy-protect-api/issues/13) for WebRTC/HLS
@@ -153,7 +154,7 @@ async with ClientSession(trace_configs=[event_redirect_trace()]) as events:
 
 Both callbacks are synchronous and must return quickly. Schedule reconciliation
 when the connection becomes ready and on relevant hints. The listener only
-exposes selected event types. This interface does not handle media signalling.
+exposes selected event types. The event callback does not expose media payloads.
 
 To stop the listener, cancel and await its task before closing the client and
 the event session. `run()` can also return normally if account authorization
@@ -165,3 +166,35 @@ Keep REST polling active when the listener exits. After reauthentication or
 once the WebSocket rejection has cleared, start a new task calling `run()` with
 the working client and an open, redirect-protected event session. Wait for the
 previous task to finish before starting another listener.
+
+## Experimental WebRTC playback
+
+Install the `webrtc` extra for receive-only playback. Use a single
+`Playback` per viewer with the existing authenticated event stream and
+`SomfyClient.video_ready`. Forward browser ICE candidates to `candidate()`
+and call `stop()` on unsubscribe. Call `EventStream.stop_video(site, device)`
+before requesting shutter closure and whenever the shutter is no longer
+confirmed open, including after a failed status refresh. Only one session per stream is supported.
+The viewer peer uses host candidates by default. For remote viewers, pass
+`Playback(viewer_ice_servers=[RTCIceServer(urls="stun:example.org")])`
+with your own aiortc STUN or TURN configuration. Pass `camera_ice_servers`
+to configure a separate fallback for the camera peer when it has no fresh
+or unexpired cached Somfy TURN configuration.
+
+Testing so far covers the Somfy One. Long-running playback remains experimental.
+
+The listener renews its connection after 30 minutes without application
+messages, deferring renewal during playback and provider cooldowns.
+The video call uses the current event connection and makes one start request.
+Both peers must connect and relay the first video frame (or the first audio
+frame for an audio-only viewer) within 25 seconds. The playback stage
+distinguishes waiting for a session assignment from waiting for the offer.
+After the first frame, ten seconds without required media ends the attempt.
+
+`Playback.run()` returns a `PlaybackEnd` reason when the attempt ends.
+Callers can use `async with Playback() as playback` to retain the viewer
+peer across attempts and call `run()` again with the same viewer offer.
+The library sends the viewer answer once. Decide whether to retry based on
+the end reason and whether the viewer is still subscribed, and use bounded
+backoff. Each call checks camera readiness again before starting. Shutter
+closure and loss of event monitoring end playback without recovery.
