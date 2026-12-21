@@ -32,7 +32,10 @@ setup_kwargs = {
     "packages": packages,
     "package_data": package_data,
     "install_requires": install_requires,
-    "extras_require": {"async": ["aiohttp>=3.12,<4.0", "yarl>=1.13,<2.0"]},
+    "extras_require": {
+        "async": ["aiohttp>=3.12,<4.0", "yarl>=1.13,<2.0"],
+        "webrtc": ["aiohttp>=3.12,<4.0", "yarl>=1.13,<2.0", "aiortc>=1.14,<2"],
+    },
     "python_requires": ">=3.10,<4.0",
 }
 

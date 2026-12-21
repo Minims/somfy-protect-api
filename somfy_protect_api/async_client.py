@@ -452,6 +452,23 @@ class SomfyClient:
                 if not self._closing[key]:
                     del self._closing[key]
 
+    async def video_ready(self, site_id: str, device_id: str) -> bool:
+        """Check the current device and privacy state before negotiating video."""
+        async with self._media_lock:
+            raw = object_payload(await self._rest(protocol.get_device(site_id, device_id)))
+            device = _device(site_id, raw)
+            return (
+                device.id == device_id
+                and raw.get("site_id") == site_id
+                and device.camera
+                and device.has_shutter
+                and device.online is not False
+                and device.shutter is ShutterState.OPEN
+                and (site_id, device_id) not in self._closing
+                and raw.get("video_backend") == "webrtc"
+                and self._budget.cooldown <= 0
+            )
+
     async def _camera(self, site_id: str, device_id: str) -> Device | None:
         raw = object_payload(await self._rest(protocol.get_device(site_id, device_id)))
         device = _device(site_id, raw)
