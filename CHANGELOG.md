@@ -1,3 +1,9 @@
+### 0.4.0
+* Add optional experimental receive-only WebRTC video and audio playback.
+* Preserve the viewer connection across caller-initiated camera retries.
+* Report playback end reasons and detect media inactivity.
+* Harden shutter revocation, session cleanup and event acknowledgements.
+
 ### 0.3.0
 * Share REST request definitions across clients.
 * Support refresh-only OAuth sessions.

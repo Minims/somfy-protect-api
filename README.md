@@ -3,8 +3,9 @@
 Somfy Protect REST and authentication client, based on the implementation
 in [SomfyProtect2MQTT](https://github.com/Minims/SomfyProtect2MQTT).
 
-Version **0.3.0** requires **Python 3.10 or newer** and adds optional native async
-REST and WebSocket event hints. The REST API covers sites, devices, users,
+Version **0.4.0** requires **Python 3.10 or newer** and adds optional experimental
+WebRTC playback alongside native async REST and WebSocket event hints.
+The REST API covers sites, devices, users,
 security levels, alarm commands, snapshots, scenarios, history, video events,
 siren tests and access commands.
 See [issue #13](https://github.com/Minims/somfy-protect-api/issues/13) for WebRTC/HLS
