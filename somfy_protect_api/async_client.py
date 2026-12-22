@@ -461,9 +461,8 @@ class SomfyClient:
                 device.id == device_id
                 and raw.get("site_id") == site_id
                 and device.camera
-                and device.has_shutter
                 and device.online is not False
-                and device.shutter is ShutterState.OPEN
+                and (not device.has_shutter or device.shutter is ShutterState.OPEN)
                 and (site_id, device_id) not in self._closing
                 and raw.get("video_backend") == "webrtc"
                 and self._budget.cooldown <= 0
@@ -494,7 +493,7 @@ class SomfyClient:
             return False
         return (
             key not in self._closing
-            and device.shutter is ShutterState.OPEN
+            and (not device.has_shutter or device.shutter is ShutterState.OPEN)
             and device.online is not False
         )
 
@@ -531,7 +530,7 @@ class SomfyClient:
             self._pending_capture = None
 
     async def snapshot(self, site_id: str, device_id: str) -> bytes | None:
-        """Read a JPEG only when fresh cloud device state confirms the shutter is open."""
+        """Read a JPEG after checking availability and any privacy shutter."""
         async with self._media_lock:
             if not await self._camera_open(site_id, device_id):
                 return None
@@ -544,7 +543,7 @@ class SomfyClient:
         return None
 
     async def refresh_snapshot(self, site_id: str, device_id: str) -> bool:
-        """Request a fresh cloud capture if the shutter is open."""
+        """Request a fresh cloud capture if any privacy shutter is open."""
         async with self._media_lock:
             if not await self._camera_open(site_id, device_id):
                 return False

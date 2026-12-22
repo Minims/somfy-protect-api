@@ -306,6 +306,28 @@ async def test_commands_are_never_retried(
     assert len(requests(http, "POST", OAUTH)) == int(response == {"status": 401})
 
 
+async def test_media_without_shutter(http, stored_token):
+    key = ("fixture-site", "fixture-device")
+    data = {**DEVICE_PAYLOAD, "video_backend": "webrtc", "status": {"device_lost": False}}
+    http.get(DEVICE, payload=data, repeat=True)
+    http.post(SNAPSHOT, body=JPEG, content_type="image/jpeg")
+    http.post(REFRESH_SNAPSHOT, status=204)
+    async with ClientSession() as session:
+        client = SomfyClient(session, stored_token)
+        assert await client.snapshot(*key) == JPEG
+        assert await client.refresh_snapshot(*key)
+        assert await client.video_ready(*key)
+
+
+@pytest.mark.parametrize(("lost", "backend"), [(True, "webrtc"), (False, None)])
+async def test_video_without_shutter_requires_available_webrtc(http, stored_token, lost, backend):
+    data = {**DEVICE_PAYLOAD, "video_backend": backend, "status": {"device_lost": lost}}
+    http.get(DEVICE, payload=data)
+    async with ClientSession() as session:
+        client = SomfyClient(session, stored_token)
+        assert not await client.video_ready("fixture-site", "fixture-device")
+
+
 @pytest.mark.parametrize(("shutter", "lost"), [("closed", False), (None, False), ("opened", True)])
 async def test_snapshot_and_capture_require_confirmed_open_shutter(
     http, stored_token, shutter, lost
