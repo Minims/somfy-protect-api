@@ -4,11 +4,26 @@ Source: somfy_protect_api/api/somfy_protect_api.py at
 0cc1042ddf5e69f340b38e8e4ceddd4b87295ef3 (GPL-3.0-only).
 """
 
+from enum import Enum
 from typing import NamedTuple
 from urllib.parse import quote
 
 BASE_URL = "https://api.myfox.io"
 SITES_PATH = "/v3/site"
+
+
+class SirenSound(str, Enum):
+    """Supported device test sounds."""
+
+    SMOKE = "smokeExtended"
+    ALARM = "siren1s"
+    ARMING = "armed"
+    DISARMING = "disarmed"
+    INTRUSION = "intrusion"
+    CONFIRMATION = "ok"
+
+
+SIREN_TEST_SOUNDS = tuple(sound.value for sound in SirenSound)
 
 
 class Request(NamedTuple):
@@ -37,6 +52,22 @@ def get_device(site_id: str, device_id: str) -> Request:
 
 def set_security(site_id: str, status: str) -> Request:
     return Request("PUT", f"{get_site(site_id).path}/security", {"status": status})
+
+
+def test_siren(site_id: str, device_id: str, sound: str) -> Request:
+    if sound not in SIREN_TEST_SOUNDS:
+        raise ValueError("Unsupported siren test sound")
+    return Request(
+        "POST",
+        f"{get_device(site_id, device_id).path}/sound/{SirenSound(sound).value}",
+        {},
+    )
+
+
+def trigger_alarm(site_id: str, mode: str = "alarm") -> Request:
+    if mode not in ("alarm", "silent"):
+        raise ValueError("Unsupported alarm mode")
+    return Request("POST", f"{get_site(site_id).path}/panic", {"type": mode})
 
 
 def device_action(

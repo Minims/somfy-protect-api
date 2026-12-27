@@ -33,6 +33,10 @@ from ._async_transport import (
 from .events import EventStream
 
 
+SIREN_TEST_SOUNDS = protocol.SIREN_TEST_SOUNDS
+SirenSound = protocol.SirenSound
+
+
 class _StringEnum(str, Enum):
     __str__ = str.__str__
 
@@ -92,6 +96,7 @@ class Device:
     online: bool | None
     battery_low: bool | None
     metrics: dict[str, int | float]
+    siren: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,6 +185,7 @@ def _device(site_id: str, data: dict[str, Any]) -> Device:
         _online(status),
         low if isinstance(low, bool) else None,
         metrics,
+        siren=one or "siren" in kind or "siren" in (model or "").casefold(),
     )
 
 
@@ -427,6 +433,14 @@ class SomfyClient:
     async def set_security(self, site_id: str, level: SecurityLevel) -> None:
         """Set a supported alarm mode once."""
         await self._rest(protocol.set_security(site_id, level.value))
+
+    async def test_siren(self, site_id: str, device_id: str, sound: str) -> None:
+        """Play one supported siren test sound on a specific device."""
+        await self._rest(protocol.test_siren(site_id, device_id, sound))
+
+    async def trigger_alarm(self, site_id: str, *, silent: bool = False) -> None:
+        """Trigger the site's alarm or silent panic alert exactly once."""
+        await self._rest(protocol.trigger_alarm(site_id, "silent" if silent else "alarm"))
 
     async def set_shutter(self, site_id: str, device_id: str, *, closed: bool) -> bool:
         """Move the shutter once and return whether Somfy confirmed the target state."""
