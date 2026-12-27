@@ -442,6 +442,10 @@ class SomfyClient:
         """Trigger the site's alarm or silent panic alert exactly once."""
         await self._rest(protocol.trigger_alarm(site_id, "silent" if silent else "alarm"))
 
+    async def stop_alarm(self, site_id: str) -> None:
+        """Stop the site's active alarm."""
+        await self._rest(protocol.stop_alarm(site_id))
+
     async def set_shutter(self, site_id: str, device_id: str, *, closed: bool) -> bool:
         """Move the shutter once and return whether Somfy confirmed the target state."""
         key = (site_id, device_id)

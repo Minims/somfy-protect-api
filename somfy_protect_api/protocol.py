@@ -70,6 +70,10 @@ def trigger_alarm(site_id: str, mode: str = "alarm") -> Request:
     return Request("POST", f"{get_site(site_id).path}/panic", {"type": mode})
 
 
+def stop_alarm(site_id: str) -> Request:
+    return Request("PUT", f"{get_site(site_id).path}/alarm/stop", {})
+
+
 def device_action(
     site_id: str, device_id: str, action: str, video_backend: str | None = None
 ) -> Request:

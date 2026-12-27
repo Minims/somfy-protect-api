@@ -82,3 +82,37 @@ async def test_trigger_alarm_mode(http, stored_token, silent, mode):
     calls = requests(http, "POST", f"{SITE}/fixture-site/panic")
     assert len(calls) == 1
     assert calls[0].kwargs["json"] == {"type": mode}
+
+
+async def test_trigger_and_stop_alarm(http, stored_token):
+    """Stop the active alarm on the same site without changing its arming level."""
+    panic_url = f"{SITE}/fixture-site/panic"
+    stop_url = f"{SITE}/fixture-site/alarm/stop"
+    http.post(panic_url, status=204)
+    http.put(stop_url, status=204)
+    async with ClientSession() as session:
+        client = SomfyClient(session, stored_token)
+        await client.trigger_alarm("fixture-site")
+        await client.stop_alarm("fixture-site")
+
+    assert [(method, str(url)) for method, url in http.requests] == [
+        ("POST", panic_url),
+        ("PUT", stop_url),
+    ]
+    (start,) = requests(http, "POST", panic_url)
+    (stop,) = requests(http, "PUT", stop_url)
+    assert start.kwargs["json"] == {"type": "alarm"}
+    assert stop.kwargs["json"] == {}
+
+
+async def test_stop_alarm_propagates_rate_limit(http, stored_token):
+    """Surface the failed stop and respect the server's cooldown."""
+    stop_url = f"{SITE}/fixture-site/alarm/stop"
+    http.put(stop_url, status=429, headers={"Retry-After": "45"})
+    async with ClientSession() as session:
+        client = SomfyClient(session, stored_token)
+        for _ in range(2):
+            with pytest.raises(RateLimitError):
+                await client.stop_alarm("fixture-site")
+
+    assert len(requests(http, "PUT", stop_url)) == 1
