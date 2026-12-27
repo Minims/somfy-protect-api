@@ -306,10 +306,17 @@ async def test_commands_are_never_retried(
     assert len(requests(http, "POST", OAUTH)) == int(response == {"status": 401})
 
 
+OUTDOOR_CAMERA = {
+    **DEVICE_PAYLOAD,
+    "device_definition": {"type": "camera", "label": "Somfy Outdoor Camera"},
+    "video_backend": "webrtc",
+    "status": {"device_lost": False},
+}
+
+
 async def test_media_without_shutter(http, stored_token):
     key = ("fixture-site", "fixture-device")
-    data = {**DEVICE_PAYLOAD, "video_backend": "webrtc", "status": {"device_lost": False}}
-    http.get(DEVICE, payload=data, repeat=True)
+    http.get(DEVICE, payload=OUTDOOR_CAMERA, repeat=True)
     http.post(SNAPSHOT, body=JPEG, content_type="image/jpeg")
     http.post(REFRESH_SNAPSHOT, status=204)
     async with ClientSession() as session:
@@ -321,11 +328,39 @@ async def test_media_without_shutter(http, stored_token):
 
 @pytest.mark.parametrize(("lost", "backend"), [(True, "webrtc"), (False, None)])
 async def test_video_without_shutter_requires_available_webrtc(http, stored_token, lost, backend):
-    data = {**DEVICE_PAYLOAD, "video_backend": backend, "status": {"device_lost": lost}}
+    data = {**OUTDOOR_CAMERA, "video_backend": backend, "status": {"device_lost": lost}}
     http.get(DEVICE, payload=data)
     async with ClientSession() as session:
         client = SomfyClient(session, stored_token)
         assert not await client.video_ready("fixture-site", "fixture-device")
+
+
+@pytest.mark.parametrize("model", ["Indoor Camera", "Somfy Outdoor Camera", "Unknown Camera"])
+async def test_missing_state_after_closed_blocks_media(http, stored_token, model):
+    key = ("fixture-site", "fixture-device")
+    data = {**OUTDOOR_CAMERA, "device_definition": {"type": "camera", "label": model}}
+    closed = {**data, "status": {"device_lost": False, "shutter_state": "closed"}}
+    http.get(DEVICE, payload=closed)
+    http.get(DEVICE, payload=data, repeat=True)
+    async with ClientSession() as session:
+        client = SomfyClient(session, stored_token)
+        assert not await client.video_ready(*key)
+        assert await client.snapshot(*key) is None
+        assert not await client.refresh_snapshot(*key)
+        assert not await client.video_ready(*key)
+    assert not requests(http, "POST", SNAPSHOT)
+    assert not requests(http, "POST", REFRESH_SNAPSHOT)
+
+
+async def test_unknown_shutter_capability_blocks_media(http, stored_token):
+    data = {**OUTDOOR_CAMERA, "device_definition": {"type": "camera"}}
+    http.get(DEVICE, payload=data, repeat=True)
+    key = ("fixture-site", "fixture-device")
+    async with ClientSession() as session:
+        client = SomfyClient(session, stored_token)
+        assert await client.snapshot(*key) is None
+        assert not await client.refresh_snapshot(*key)
+        assert not await client.video_ready(*key)
 
 
 @pytest.mark.parametrize(("shutter", "lost"), [("closed", False), (None, False), ("opened", True)])
