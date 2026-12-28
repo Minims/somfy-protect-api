@@ -1,3 +1,8 @@
+### 0.4.1
+* Add async siren detection, device sound tests and site alarm trigger/stop commands.
+* Support snapshots and WebRTC on confirmed shutterless Outdoor Cameras.
+* Keep media blocked when privacy shutter capability or position is unknown.
+
 ### 0.4.0
 * Add optional experimental receive-only WebRTC video and audio playback.
 * Preserve the viewer connection across caller-initiated camera retries.
