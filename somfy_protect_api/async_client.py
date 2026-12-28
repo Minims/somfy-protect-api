@@ -33,6 +33,10 @@ from ._async_transport import (
 from .events import EventStream
 
 
+SIREN_TEST_SOUNDS = protocol.SIREN_TEST_SOUNDS
+SirenSound = protocol.SirenSound
+
+
 class _StringEnum(str, Enum):
     __str__ = str.__str__
 
@@ -87,11 +91,12 @@ class Device:
     model: str | None
     version: str | None
     camera: bool
-    has_shutter: bool
+    has_shutter: bool | None
     shutter: ShutterState | None
     online: bool | None
     battery_low: bool | None
     metrics: dict[str, int | float]
+    siren: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,7 +152,9 @@ def _site(data: dict[str, Any]) -> Site:
     )
 
 
-def _device(site_id: str, data: dict[str, Any]) -> Device:
+def _device(
+    site_id: str, data: dict[str, Any], known_shutters: set[tuple[str, str]]
+) -> Device:
     definition = data.get("device_definition")
     definition = definition if isinstance(definition, dict) else {}
     status = data.get("status")
@@ -155,6 +162,17 @@ def _device(site_id: str, data: dict[str, Any]) -> Device:
     kind = (_text(definition.get("type")) or "").lower()
     model = _text(definition.get("label"))
     one = (model or "").casefold() in {"somfy one", "somfy one plus", "somfy one+"}
+    device_id = _identifier(data, "device_id")
+    key = (site_id, device_id)
+    # Remember capability, never position. A later partial response must not
+    # override a reported shutter with the shutterless model fallback.
+    if one or "shutter_state" in status:
+        known_shutters.add(key)
+    has_shutter = None
+    if key in known_shutters:
+        has_shutter = True
+    elif model == "Somfy Outdoor Camera":
+        has_shutter = False
     shutter = status.get("shutter_state")
     low = status.get("battery_low")
     metrics = {}
@@ -170,16 +188,17 @@ def _device(site_id: str, data: dict[str, Any]) -> Device:
 
     return Device(
         site_id,
-        _identifier(data, "device_id"),
+        device_id,
         _text(data.get("label")) or model or "Somfy Protect",
         model,
         _text(data.get("version")),
         one or "camera" in kind or "allinone" in kind,
-        one or "shutter_state" in status,
+        has_shutter,
         ShutterState(shutter) if shutter in tuple(ShutterState) else None,
         _online(status),
         low if isinstance(low, bool) else None,
         metrics,
+        siren=one or "siren" in kind or "siren" in (model or "").casefold(),
     )
 
 
@@ -206,6 +225,7 @@ class SomfyClient:
         self._refresh_task: asyncio.Task[Token] | None = None
         self._media_lock = asyncio.Lock()
         self._pending_capture: tuple[tuple[str, str], asyncio.Task[bytes]] | None = None
+        self._known_shutters: set[tuple[str, str]] = set()
         self._closing: Counter[tuple[str, str]] = Counter()
         self._rejected_token: Token | None = None
         self._operations: set[asyncio.Task[object]] = set()
@@ -419,7 +439,7 @@ class SomfyClient:
                 raise ProtocolError("Somfy returned a different site")
             sites[site_id] = site
             for raw in items_payload(await self._rest(protocol.list_devices(site_id))):
-                device = _device(site_id, raw)
+                device = _device(site_id, raw, self._known_shutters)
                 key = (site_id, device.id)
                 devices[key] = device
         return Inventory(sites, devices)
@@ -427,6 +447,18 @@ class SomfyClient:
     async def set_security(self, site_id: str, level: SecurityLevel) -> None:
         """Set a supported alarm mode once."""
         await self._rest(protocol.set_security(site_id, level.value))
+
+    async def test_siren(self, site_id: str, device_id: str, sound: str) -> None:
+        """Play one supported siren test sound on a specific device."""
+        await self._rest(protocol.test_siren(site_id, device_id, sound))
+
+    async def trigger_alarm(self, site_id: str, *, silent: bool = False) -> None:
+        """Trigger the site's alarm or silent panic alert exactly once."""
+        await self._rest(protocol.trigger_alarm(site_id, "silent" if silent else "alarm"))
+
+    async def stop_alarm(self, site_id: str) -> None:
+        """Stop the site's active alarm."""
+        await self._rest(protocol.stop_alarm(site_id))
 
     async def set_shutter(self, site_id: str, device_id: str, *, closed: bool) -> bool:
         """Move the shutter once and return whether Somfy confirmed the target state."""
@@ -456,14 +488,13 @@ class SomfyClient:
         """Check the current device and privacy state before negotiating video."""
         async with self._media_lock:
             raw = object_payload(await self._rest(protocol.get_device(site_id, device_id)))
-            device = _device(site_id, raw)
+            device = _device(site_id, raw, self._known_shutters)
             return (
                 device.id == device_id
                 and raw.get("site_id") == site_id
                 and device.camera
-                and device.has_shutter
                 and device.online is not False
-                and device.shutter is ShutterState.OPEN
+                and (device.has_shutter is False or device.shutter is ShutterState.OPEN)
                 and (site_id, device_id) not in self._closing
                 and raw.get("video_backend") == "webrtc"
                 and self._budget.cooldown <= 0
@@ -471,7 +502,7 @@ class SomfyClient:
 
     async def _camera(self, site_id: str, device_id: str) -> Device | None:
         raw = object_payload(await self._rest(protocol.get_device(site_id, device_id)))
-        device = _device(site_id, raw)
+        device = _device(site_id, raw, self._known_shutters)
         if device.id != device_id or raw.get("site_id") != site_id or not device.camera:
             return None
         return device
@@ -494,7 +525,7 @@ class SomfyClient:
             return False
         return (
             key not in self._closing
-            and device.shutter is ShutterState.OPEN
+            and (device.has_shutter is False or device.shutter is ShutterState.OPEN)
             and device.online is not False
         )
 
@@ -531,7 +562,7 @@ class SomfyClient:
             self._pending_capture = None
 
     async def snapshot(self, site_id: str, device_id: str) -> bytes | None:
-        """Read a JPEG only when fresh cloud device state confirms the shutter is open."""
+        """Read a JPEG after checking availability and any privacy shutter."""
         async with self._media_lock:
             if not await self._camera_open(site_id, device_id):
                 return None
@@ -544,7 +575,7 @@ class SomfyClient:
         return None
 
     async def refresh_snapshot(self, site_id: str, device_id: str) -> bool:
-        """Request a fresh cloud capture if the shutter is open."""
+        """Request a fresh cloud capture if any privacy shutter is open."""
         async with self._media_lock:
             if not await self._camera_open(site_id, device_id):
                 return False
