@@ -270,6 +270,42 @@ async def test_get_retries_one_connection_error(http, stored_token):
     assert len(requests(http, "GET", SITE)) == 2
 
 
+async def test_reboot_device(http, stored_token):
+    url = f"{DEVICE}/action"
+    http.post(url, status=204)
+    async with ClientSession() as session:
+        await SomfyClient(session, stored_token).reboot_device(
+            "fixture-site", "fixture-device"
+        )
+
+    (reboot,) = requests(http, "POST", url)
+    assert reboot.kwargs["json"] == {"action": "reboot"}
+
+
+@pytest.mark.parametrize(
+    ("response", "error"),
+    [
+        ({"status": 401}, CommandError),
+        ({"status": 503}, SomfyConnectionError),
+        (
+            {"exception": aiohttp.ClientConnectionError("fixture-connection-error")},
+            SomfyConnectionError,
+        ),
+    ],
+)
+async def test_reboot_device_is_never_retried(http, stored_token, response, error):
+    url = f"{DEVICE}/action"
+    http.post(url, **response)
+    async with ClientSession() as session:
+        with pytest.raises(error):
+            await SomfyClient(session, stored_token).reboot_device(
+                "fixture-site", "fixture-device"
+            )
+
+    assert len(requests(http, "POST", url)) == 1
+    assert not requests(http, "POST", OAUTH)
+
+
 @pytest.mark.parametrize(
     ("response", "error"),
     [

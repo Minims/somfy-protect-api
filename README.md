@@ -135,6 +135,10 @@ The caller closes the HTTP session. Use explicit login for initial sign-in.
 Refresh never falls back to a password grant. Share a RequestBudget across
 clients when they share a quota. Do not retry a dispatched control command.
 
+Request a reboot on a device that supports it with
+`await client.reboot_device(site_id, device_id)`. A successful call means
+Somfy accepted the command. It does not wait for the device to come back online.
+
 For offline testing, install `python -m pip install -e '.[async]' pytest pytest-asyncio aioresponses pytest-socket`
 and run
 `python -m pytest --disable-socket --allow-unix-socket --allow-hosts=127.0.0.1`.
