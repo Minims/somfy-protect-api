@@ -460,6 +460,10 @@ class SomfyClient:
         """Stop the site's active alarm."""
         await self._rest(protocol.stop_alarm(site_id))
 
+    async def reboot_device(self, site_id: str, device_id: str) -> None:
+        """Request a reboot of the specified device."""
+        await self._rest(protocol.device_action(site_id, device_id, "reboot"))
+
     async def set_shutter(self, site_id: str, device_id: str, *, closed: bool) -> bool:
         """Move the shutter once and return whether Somfy confirmed the target state."""
         key = (site_id, device_id)
