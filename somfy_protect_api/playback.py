@@ -5,6 +5,7 @@ by Minims and contributors, GPL-3.0. See ASYNC_NOTICE.md.
 """
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable, Sequence
 from fractions import Fraction
 from math import ceil
@@ -19,6 +20,8 @@ from aiortc import (
 from aiortc.sdp import SessionDescription, candidate_from_sdp
 
 from .video import PlaybackEnd, finish_cleanup
+
+_LOGGER = logging.getLogger(__name__)
 
 SETUP_TIMEOUT = 25
 MEDIA_TIMEOUT = 10
@@ -175,8 +178,14 @@ class Playback:
         self._connected.clear()
         self._first_frame.clear()
         self._camera_ended.clear()
-        async with stream.video(site, device, self._stopped) as video:
-            return await self._call(video, ready, offer, answer)
+        try:
+            async with stream.video(site, device, self._stopped) as video:
+                reason = await self._call(video, ready, offer, answer)
+        except Exception as error:
+            _LOGGER.debug("WebRTC failed during %s (%s)", self.stage, type(error).__name__)
+            raise
+        _LOGGER.debug("WebRTC ended during %s (%s)", self.stage, reason.value)
+        return reason
 
     async def _call(self, video, ready, offer, answer):
         tasks = [
@@ -194,6 +203,10 @@ class Playback:
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if not done:
+                _LOGGER.debug(
+                    "WebRTC setup timeout: peers_connected=%s first_frame=%s",
+                    self._connected.is_set(), self._first_frame.is_set(),
+                )
                 raise asyncio.TimeoutError
             stalled = None
             if done == {media_ready}:
@@ -376,8 +389,15 @@ class Playback:
             self._camera_ended.set()
 
     def _watch(self, peer):
+        role = "camera" if peer is self._camera else "viewer"
+
+        @peer.on("iceconnectionstatechange")
+        def ice_changed():
+            _LOGGER.debug("WebRTC %s ICE state: %s", role, peer.iceConnectionState)
+
         @peer.on("connectionstatechange")
         def connection_changed():
+            _LOGGER.debug("WebRTC %s connection state: %s", role, peer.connectionState)
             if peer.connectionState in ("failed", "closed"):
                 if peer is self._camera:
                     self._camera_ended.set()

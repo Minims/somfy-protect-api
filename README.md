@@ -167,6 +167,24 @@ once the WebSocket rejection has cleared, start a new task calling `run()` with
 the working client and an open, redirect-protected event session. Wait for the
 previous task to finish before starting another listener.
 
+## Async snapshots
+
+Use `await client.snapshot(site_id, device_id)` to read the available JPEG.
+For an explicit capture, call `await client.fresh_snapshot(site_id, device_id)`.
+It reads a baseline, requests one refresh and waits four seconds before reading
+again. If the image is empty or unchanged, it waits two more seconds and tries
+once more. Each read checks camera availability and privacy. The waits exclude
+network time. API errors, including rate limits, propagate to the caller.
+
+The result is a changed JPEG or `None` if access was blocked or no change was
+confirmed. Byte comparison cannot establish capture time. An identical new
+image can be rejected, and an empty baseline provides no prior image to compare.
+Use this operation on demand because it issues several requests.
+
+For diagnostics, enable DEBUG on `somfy_protect_api.async_client` or
+`somfy_protect_api.playback` individually. These messages report operation
+failures, connection stages and peer states without media or signaling payloads.
+
 ## Experimental WebRTC playback
 
 Install the `webrtc` extra for receive-only playback. Use a single

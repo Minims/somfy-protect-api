@@ -1,6 +1,7 @@
 """Typed async interface to Somfy Protect for Home Assistant."""
 
 import asyncio
+import logging
 import time
 from collections import Counter
 from collections.abc import Callable
@@ -32,6 +33,8 @@ from ._async_transport import (
 )
 from .events import EventStream
 
+
+_LOGGER = logging.getLogger(__name__)
 
 SIREN_TEST_SOUNDS = protocol.SIREN_TEST_SOUNDS
 SirenSound = protocol.SirenSound
@@ -561,26 +564,52 @@ class SomfyClient:
         finally:
             self._pending_capture = None
 
+    async def _snapshot_request(
+        self, site_id: str, device_id: str, *, refresh: bool
+    ) -> bytes | None:
+        """Reserve None for a blocked request, distinct from an empty response."""
+        operation = "refresh" if refresh else "read"
+        async with self._media_lock:
+            try:
+                if not await self._camera_open(site_id, device_id):
+                    _LOGGER.debug("Snapshot %s blocked by camera availability or privacy", operation)
+                    return None
+                body = await self._capture(site_id, device_id, refresh=refresh)
+                if not refresh and body and not await self._camera_open(site_id, device_id):
+                    _LOGGER.debug("Snapshot discarded after camera state changed")
+                    return None
+                if not refresh and not body:
+                    _LOGGER.debug("Snapshot read returned no JPEG")
+                return body
+            except PrivacyGuardError:
+                _LOGGER.debug("Snapshot %s interrupted by shutter closure", operation)
+                return None
+            except SomfyError as error:
+                _LOGGER.debug("Snapshot %s failed (%s)", operation, type(error).__name__)
+                raise
+
     async def snapshot(self, site_id: str, device_id: str) -> bytes | None:
         """Read a JPEG after checking availability and any privacy shutter."""
-        async with self._media_lock:
-            if not await self._camera_open(site_id, device_id):
-                return None
-            try:
-                image = await self._capture(site_id, device_id, refresh=False)
-            except PrivacyGuardError:
-                return None
-            if image and await self._camera_open(site_id, device_id):
-                return image
-        return None
+        return await self._snapshot_request(site_id, device_id, refresh=False) or None
 
     async def refresh_snapshot(self, site_id: str, device_id: str) -> bool:
         """Request a fresh cloud capture if any privacy shutter is open."""
-        async with self._media_lock:
-            if not await self._camera_open(site_id, device_id):
-                return False
-            try:
-                await self._capture(site_id, device_id, refresh=True)
-            except PrivacyGuardError:
-                return False
-            return True
+        return await self._snapshot_request(site_id, device_id, refresh=True) is not None
+
+    async def fresh_snapshot(self, site_id: str, device_id: str) -> bytes | None:
+        """Request one capture and return a changed JPEG, or None if unconfirmed."""
+        previous = await self._snapshot_request(site_id, device_id, refresh=False)
+        if previous is None or not await self.refresh_snapshot(site_id, device_id):
+            return None
+
+        # The refresh acknowledgement can precede publication by several seconds.
+        # Leave the media lock free for shutter commands between guarded reads.
+        for delay in (4, 2):
+            await asyncio.sleep(delay)
+            image = await self._snapshot_request(site_id, device_id, refresh=False)
+            if image is None:
+                return None
+            if image and image != previous:
+                return image
+        _LOGGER.debug("Snapshot refresh produced no changed JPEG within the polling window")
+        return None
